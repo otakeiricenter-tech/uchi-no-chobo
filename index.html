@@ -38,6 +38,7 @@ input[type=checkbox]{width:24px;min-height:24px;height:24px}
 .tag{display:inline-block;border-radius:4px;padding:0 8px;font-size:15px;font-weight:700;background:#e2e9e5;white-space:nowrap}
 .tag.ask{background:var(--yolk)}.tag.ok{background:#cfe8dc}
 .warn{background:var(--warnbg);border-radius:6px;padding:6px 10px;margin:6px 0}.err{background:var(--badbg);color:var(--bad);border-radius:6px;padding:6px 10px;margin:6px 0}
+#wait{background:var(--warnbg);padding:8px 16px;border-bottom:1px solid var(--line);font-size:16px}#wait summary{padding:6px 0;cursor:pointer}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
 @media(max-width:480px){.big{font-size:23px}.two{gap:8px}}
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:16px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;white-space:nowrap}th{color:var(--sub)}
@@ -53,6 +54,7 @@ dialog{border:0;border-radius:12px;padding:16px;width:min(1080px,96vw);max-heigh
 <link rel="manifest" href="manifest.webmanifest"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="うちの帳簿"><meta name="theme-color" content="#17614a"><meta name="robots" content="noindex"><meta name="referrer" content="no-referrer"><link rel="icon" href="icons/192.png"><link rel="apple-touch-icon" href="icons/180.png"></head>
 <body>
 <header><b>うちの帳簿</b><button class="small" id="reload">更新</button></header>
+<div id="wait" hidden></div>
 <main id="main" aria-live="polite"><p>読み込んでいます…</p></main>
 <nav id="nav"></nav>
 <div id="toast" role="status" hidden></div>
@@ -61,7 +63,49 @@ dialog{border:0;border-radius:12px;padding:16px;width:min(1080px,96vw);max-heigh
 <input type="file" id="pickFile" accept="image/*,application/pdf" multiple hidden>
 <script>
 'use strict';
-let KEY='',st=null,tab='snap',ym='',files=[],pay='現金',busy=false,saleForm={product:'',pay:'現金'},moveKind='出金',cmp={};
+// 最後に受け取った内容(b)に、まだ反映されていない手元の操作(list)を重ねて表示用の内容を作る。
+// 操作 o: {t:表, id, prev:直す前, next:直した後（取り消しは null）, sentAt:送信済みの時刻}
+function cashRow(t, x) {
+  if (!x) return null;
+  if (t === 'sales') return x.pay === '現金' ? { t: t, id: x.id, date: x.date, order: 1, label: '売上 ' + x.product, amount: x.gross, note: x.memo || '' } : null;
+  if (t === 'moves') return { t: t, id: x.id, date: x.date, order: 2, label: x.memo || x.kind, amount: (/入金|おろした|入れた/.test(x.kind) ? 1 : -1) * x.amount, note: x.memo ? '' : 'メモなし' };
+  return x.pay === '現金' ? { t: t, id: x.id, date: x.shotDate, order: 3, label: x.memo || 'レシート', amount: -(x.guess || 0), note: x.guess ? '処理待ち' : '金額が未入力' } : null;
+}
+function overlay(b, list) {
+  var s = JSON.parse(JSON.stringify(b)), c = s.cash, m = s.ym, from = s.opening.date || '';
+  var live = list.filter(function (o) { return !o.sentAt || o.sentAt > (b.at || 0); });
+  // その月の始めの残高。記録のない過去の月はわからないので null（残高を出さない）
+  var carry = c.rows.length ? c.rows[0].balance - c.rows[0].amount : m >= b.today.slice(0, 7) ? c.balance : null;
+  s.wait = live.filter(function (o) { return !o.sentAt; });
+  s.salesTotal = s.summary.sales;
+  live.forEach(function (o) {
+    var L = s[o.t], i = L.map(function (x) { return x.id; }).indexOf(o.id);
+    if (o.fn === 'answer') { if (i >= 0) L[i].answer = o.next.answer; return; }
+    var p = cashRow(o.t, o.prev), n = cashRow(o.t, o.next);
+    [[p, -1], [n, 1]].forEach(function (a) {
+      var e = a[0], k = a[1];
+      if (!e) return;
+      if (e.t === 'receipts' && !e.amount) c.unknown += k;
+      if (e.date < from) { c.before += k; return; }
+      c.balance += k * e.amount;
+      if (e.date < m + '-01' && carry !== null) carry += k * e.amount;
+    });
+    var j = c.rows.map(function (r) { return r.t + r.id; }).indexOf(o.t + o.id);
+    var show = n && n.date.slice(0, 7) === m && n.date >= from;
+    if (j >= 0) { if (show) c.rows[j] = n; else c.rows.splice(j, 1); } else if (show) c.rows.push(n);
+    var inM = function (x) { return x && (o.t === 'receipts' || x.date.slice(0, 7) === m); };
+    if (o.t === 'sales') s.salesTotal += (inM(o.next) ? o.next.gross : 0) - (inM(o.prev) ? o.prev.gross : 0);
+    if (inM(o.next)) {
+      var x = Object.assign({}, i >= 0 ? L[i] : {}, o.next, { wait: !o.sentAt });
+      if (i >= 0) L[i] = x; else L.push(x);
+    } else if (i >= 0) L.splice(i, 1);
+  });
+  c.rows.sort(function (a, d) { return a.date < d.date ? -1 : a.date > d.date ? 1 : a.order - d.order; });
+  c.rows.forEach(function (r) { if (carry !== null) carry += r.amount; r.balance = carry; });
+  return s;
+}
+
+let KEY='',st=null,base=null,off=false,netErr='',tab='snap',ym='',files=[],pay='現金',busy=false,saleForm={product:'',pay:'現金'},moveKind='出金',cmp={};
 const $=s=>document.querySelector(s),main=$('#main');
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const yen=n=>(n<0?'−':'')+Math.abs(n).toLocaleString('ja-JP')+'円';
@@ -70,57 +114,100 @@ const num=s=>{s=String(s).normalize('NFKC').replace(/[,円\s]/g,'');return /^\d+
 function newId(h){const d=new Date(),p=n=>String(n).padStart(2,'0');return h+d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+'-'+p(d.getHours())+p(d.getMinutes())+p(d.getSeconds())+'-'+Array.from(crypto.getRandomValues(new Uint8Array(4)),b=>'abcdefghijklmnopqrstuvwxyz0123456789'[b%36]).join('')}
 // Googleのページとして開いたときは google.script、携帯に入れたアプリのときは fetch で通信する
 const GAS=typeof google!=='undefined'&&google.script,NONET='通信できませんでした。電波を確認してください。';let API='';
-async function call(fn,args){if(!GAS){let r;try{r=await(await fetch(API,{method:'POST',body:JSON.stringify({key:KEY,fn,args:args||{}})})).json()}catch(e){throw new Error(NONET)}if(r.ok)return r.value;throw Object.assign(new Error(r.error),{server:true})}
+async function call(fn,args){if(!GAS){const c=new AbortController(),t=setTimeout(()=>c.abort(),fn==='addReceipt'?90000:30000);let x,r;
+ try{x=await(await fetch(API,{method:'POST',signal:c.signal,body:JSON.stringify({key:KEY,fn,args:args||{}})})).text()}catch(e){throw new Error(NONET)}finally{clearTimeout(t)}
+ try{r=JSON.parse(x)}catch(e){throw new Error('Googleから正しい返事がありませんでした。少し待ってからもう一度試してください。')}
+ if(r.ok)return r.value;throw Object.assign(new Error(r.error),{server:true})}
 return new Promise((ok,ng)=>{google.script.run.withSuccessHandler(t=>{const r=JSON.parse(t);r.ok?ok(r.value):ng(Object.assign(new Error(r.error),{server:true}))}).withFailureHandler(e=>ng(new Error(NONET))).api(JSON.stringify({key:KEY,fn,args:args||{}}))})}
 let tt;function toast(m,bad){const t=$('#toast');t.textContent=m;t.className=bad?'bad':'';t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,bad?8000:3500)}
 async function run(f,msg){if(busy)return;busy=true;document.body.style.cursor='progress';try{await f();if(msg)toast(msg);return true}catch(e){toast(e.message,true)}finally{busy=false;document.body.style.cursor=''}}
-// 送れなかった写真を端末に残す
-const db=()=>new Promise((ok,ng)=>{const r=indexedDB.open('jikka',1);r.onupgradeneeded=()=>r.result.createObjectStore('q',{keyPath:'id'});r.onsuccess=()=>ok(r.result);r.onerror=()=>ng(r.error)});
-async function q(mode,f){const d=await db();return new Promise((ok,ng)=>{const t=d.transaction('q',mode),r=f(t.objectStore('q'));t.oncomplete=()=>ok(r.result);t.onerror=()=>ng(t.error)})}
-const queued=()=>q('readonly',s=>s.getAll()).catch(()=>[]);
-let flushErr='';
-async function flush(){let left=0;flushErr='';for(const it of await queued()){try{await call('addReceipt',it);await q('readwrite',s=>s.delete(it.id))}catch(e){left++;flushErr=e.message;if(!e.server)break}}return left}
+// ---- 書きため：入力はまず携帯に残し、古い順に送る。送れたら印を付け、次に受け取った内容に含まれたら消す ----
+const wait=ms=>new Promise(r=>setTimeout(r,ms)),jst=()=>new Date(Date.now()+9*36e5).toISOString().slice(0,10);
+const keep={get(k){try{return localStorage.getItem('jikka.'+k)}catch(e){return null}},set(k,v){try{localStorage.setItem('jikka.'+k,v)}catch(e){}}};
+const tick=()=>{const v=Math.max(Date.now(),(+keep.get('tick')||0)+1);keep.set('tick',v);return v}; // 時計が戻っても増え続ける番号
+const db=()=>new Promise((ok,ng)=>{const r=indexedDB.open('jikka',2);r.onblocked=()=>ng(new Error('ほかの画面を閉じてください'));r.onerror=()=>ng(r.error);
+ r.onsuccess=()=>{r.result.onversionchange=()=>r.result.close();ok(r.result)};
+ r.onupgradeneeded=e=>{const d=r.result,o=d.createObjectStore('ops',{keyPath:'n',autoIncrement:true}),p=d.createObjectStore('pics',{keyPath:'id'});
+  if(e.oldVersion===1)r.transaction.objectStore('q').openCursor().onsuccess=v=>{const c=v.target.result;if(!c){d.deleteObjectStore('q');return}const a=c.value;p.put({id:a.id,mime:a.mime,data:a.data});o.add(recOp(a));c.continue()}}});
+async function tx(mode,f){const d=await db();try{return await new Promise((ok,ng)=>{const t=d.transaction(['ops','pics'],mode),r=f(t.objectStore('ops'),t.objectStore('pics'));t.oncomplete=()=>ok(r&&r.result);t.onerror=t.onabort=()=>ng(t.error||new Error('携帯に保存できませんでした'))})}finally{d.close()}}
+const recOp=a=>{const x={id:a.id,pay:a.pay,memo:a.memo||'',guess:a.guess||0,shotDate:a.shotDate};return{fn:'addReceipt',args:x,t:'receipts',id:a.id,prev:null,next:Object.assign({status:'未処理'},x)}};
+const allOps=()=>tx('readonly',o=>o.getAll()).catch(()=>[]);
+const patch=(n,f)=>tx('readwrite',o=>{const r=o.get(n);r.onsuccess=()=>{if(r.result){f(r.result);o.put(r.result)}}});
+let syncing=null;
+const sync=()=>syncing||(syncing=(async()=>{netErr='';const hold=new Set(),tried=new Set();
+ for(;;){const o=(await allOps()).find(o=>!o.sentAt&&!tried.has(o.n)&&!hold.has(o.id));if(!o)return;tried.add(o.n);
+  try{let a=o.args;if(o.fn==='addReceipt'){const p=await tx('readonly',(s,q)=>q.get(o.id));a=Object.assign({},a,p&&{mime:p.mime,data:p.data})}
+   await call(o.fn,a);const at=tick();await patch(o.n,x=>{x.sentAt=at;delete x.err});if(o.fn==='addReceipt')await tx('readwrite',(s,q)=>q.delete(o.id))}
+  catch(e){if(!e.server){netErr=e.message;return}hold.add(o.id);await patch(o.n,x=>{x.err=e.message})}}
+})().finally(()=>{syncing=null}));
+// 送れるまで少しだけ待つ。間に合わなければ書きためたまま先へ進む
+async function sent(ns,ms){const late=wait(ms).then(()=>1);let left=[];
+ for(let i=0;i<2;i++){const l=await Promise.race([sync(),late]);left=(await allOps()).filter(o=>ns.includes(o.n)&&!o.sentAt);
+  if(!left.length)return{};if(l)sync().then(refresh);if(l||netErr||left.some(o=>o.err))break}
+ off=off||!left.some(o=>o.err);return{left:left.length,bad:left.find(o=>o.err)}}
+async function submit(o,date,msg){let n;try{n=await tx('readwrite',s=>s.add(o))}catch(e){await call(o.fn,o.args)}
+ const r=n===undefined?{}:await sent([n],12000);
+ if(r.bad){await tx('readwrite',s=>s.delete(n));throw new Error(r.bad.err)}
+ if($('#dlg').open)$('#dlg').close();
+ if(r.left){await show();toast('携帯に記録しました。電波が戻ると自動で送ります。'+(date&&date.slice(0,7)!==ym?`（${+date.slice(5,7)}月分です。今は${+ym.slice(5)}月を表示しています）`:''))}else{if(date)ym=date.slice(0,7);await load();toast(msg)}}
 
-async function load(){try{st=await call('state',{ym});if(!GAS)localStorage.setItem('jikka.last',JSON.stringify(st))}catch(e){const old=!GAS&&!e.server&&!st&&localStorage.getItem('jikka.last');if(!old)throw e;st=JSON.parse(old);st.today=new Date(Date.now()+9*36e5).toISOString().slice(0,10);toast('圏外のため前回の内容を出しています。写真は撮れます。',true)}ym=st.ym;await draw()}
+async function load(quiet){const at=tick();let s;
+ try{s=await call('state',{ym})}catch(e){if(!base||(e.server&&(!quiet||/リンクが正しく/.test(e.message))))throw e;if(!e.server)off=true;
+  if(!quiet){if(ym!==base.ym)toast('圏外のため、別の月は見られません。',true);else toast(e.message,true)}
+  if(!quiet||idle())await show();else await quietShow();return false}
+ if(base&&base.at>at)return true;
+ off=false;s.at=at;base=s;if(!GAS)keep.set('last',JSON.stringify(s));
+ await tx('readwrite',o=>{o.openCursor().onsuccess=e=>{const c=e.target.result;if(c){if(c.value.sentAt&&c.value.sentAt<=at)c.delete();c.continue()}}}).catch(()=>{});
+ if(!quiet||idle())await show();else await quietShow();return true}
+const merge=async()=>{if(off)base.today=jst();st=overlay(base,await allOps());ym=st.ym};
+async function show(){await merge();await draw()}
+async function quietShow(){await merge();drawWait()}
+// 入力の途中なら画面を描き直さない
+const idle=()=>!busy&&!$('#dlg').open&&!files.length&&!['imp','cmp'].includes(tab)&&!/INPUT|SELECT/.test(document.activeElement?.tagName||'')&&!main.querySelector('details[open]')&&[...main.querySelectorAll('input')].every(i=>i.value===i.defaultValue);
+let refreshing=null;
+const refresh=()=>refreshing||(refreshing=(async()=>{if(!base)return;await sync();await load(true)})().catch(fail).finally(()=>{refreshing=null}));
+addEventListener('online',()=>refresh());document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+setInterval(()=>{if(!document.hidden&&base&&st&&(off||st.wait.some(o=>!o.err)))refresh()},30000);
+const opName=o=>{const x=o.next||o.prev||{},a=x.gross??x.amount??x.guess;return ({addSale:'売上',addMove:x.kind,addReceipt:'レシート',fixReceipt:'レシート',answer:'質問の答え',remove:'取り消し'}[o.fn]||'記録')+' '+md(x.date||x.shotDate)+' '+(x.memo||x.product||'')+(a?' '+yen(a):'')+(o.prev&&o.next&&o.fn!=='answer'?'（修正）':'')};
+function drawWait(){const w=$('#wait'),l=st?st.wait:[],open=w.querySelector('details')?.open;w.hidden=!l.length&&!off;if(w.hidden){w.innerHTML='';return}
+ w.innerHTML=(off?'<div>通信できないため、前回の内容に手元の入力を足して出しています。</div>':'')+(l.length?`<details ${open||l.some(o=>o.err)?'open':''}><summary><b>まだ送っていない記録 ${l.length}件</b>（電波が戻ると自動で送ります）</summary>${l.map(o=>`<div class="row"><span>${esc(opName(o))}${o.err?`<div class="err">${esc(o.err)}</div>`:''}</span><button class="small danger" data-drop="${esc(o.id)}">やめる</button></div>`).join('')}</details>`:'')+'<button class="small" id="b-sync">今すぐ送る</button>'}
 const TABS=[['snap','撮る'],['sale','売上'],['cash','現金'],['sum','まとめ']],ADMIN=[['imp','取込'],['list','一覧'],['cmp','比較']];
 function nav(){const n=(st&&st.role==='admin'?TABS.concat(ADMIN):TABS);$('#nav').innerHTML=n.map(([k,l])=>`<button data-tab="${k}" aria-current="${k===tab}">${l}</button>`).join('')}
-async function draw(){if(st.v!==2){main.innerHTML='<div class="err">Google側のプログラムが古いままです。「コード.gs」を新しいものに貼り替え、「デプロイを管理」から新バージョンにしてください。</div>';return}nav();main.className=['imp','list'].includes(tab)?'wide':'';await VIEWS[tab]()}
+async function draw(){if(st.v!==2){main.innerHTML='<div class="err">Google側のプログラムが古いままです。「コード.gs」を新しいものに貼り替え、「デプロイを管理」から新バージョンにしてください。</div>';return}nav();drawWait();main.className=['imp','list'].includes(tab)?'wide':'';await VIEWS[tab]()}
 const pick=(name,list,cur)=>`<div class="pick" data-pick="${name}">${list.map(x=>`<button type="button" aria-pressed="${x===cur}" data-v="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
 const month=()=>`<label for="ym">見る月</label><input type="month" id="ym" value="${ym}">`;
 const pname=(p,d)=>p==='食品'?`食品（${d>='2027-04-01'&&d<='2029-03-31'?1:8}%）`:p;
-const mark=x=>x.hist&&x.hist.length?' <span class="tag">修正あり</span>':'';
-const saved=async(d,m)=>{ym=d.slice(0,7);await load();if(m)toast(m)};
+const mark=x=>(x.wait?' <span class="tag ask">未送信</span>':'')+(x.hist&&x.hist.length?' <span class="tag">修正あり</span>':'');
 const TAG={'未処理':'<span class="tag">処理待ち</span>','要確認':'<span class="tag ask">質問あり</span>','確定':'<span class="tag ok">済み</span>','除外':'<span class="tag">対象外</span>'};
 const taxLine=c=>`消費税 ${yen(c.tax)}・引ける額 <b>${yen(c.credit)}</b><br><span class="sub">${esc(c.why)}</span>`;
 
 const VIEWS={
-async snap(){
- const w=await queued(),asks=st.receipts.filter(r=>r.status==='要確認'&&!r.answer);
+snap(){
+ const asks=st.receipts.filter(r=>r.status==='要確認'&&!r.answer);
  main.innerHTML=(asks.length?`<h2>教えてください</h2>`+asks.map(r=>`<div class="card"><b>${md(r.date)} ${esc(r.vendor)} ${yen(r.total)}</b><p>${esc(r.question)}</p><button class="small" data-photo="${r.id}">写真を見る</button><label for="a-${r.id}">答え</label><input id="a-${r.id}"><p><button class="go" data-answer="${r.id}">答えを送る</button></p></div>`).join(''):'')+
  `<h2>レシートを送る</h2><button class="snap" id="b-cam">レシートを撮る</button><button id="b-pick" style="width:100%">写真・PDFから選ぶ</button>
  <div id="ready" class="card" style="margin-top:12px" ${files.length?'':'hidden'}><b>${files.length}枚を送ります</b><label>払い方</label>${pick('pay',st.lists.pays,pay)}
  <label for="shot">レシートの日付</label><input type="date" id="shot" value="${st.today}">
- ${files.length===1?'<label for="guess">金額（わかれば）</label><input id="guess" inputmode="numeric" placeholder="例 3300">':''}<label for="memo">メモ（なくてもよい）</label><input id="memo" placeholder="例 ひなの餌">
+ ${files.length===1?'<label for="guess">金額（わかれば）</label><input id="guess" inputmode="numeric" placeholder="例 3300">':''}<label for="memo">メモ（なくてもよい）</label><input id="memo" placeholder="例 仕入れ、修理代">
  <p class="two"><button id="b-cancel">やめる</button><button class="go" id="b-send">送る</button></p></div>
- ${w.length?`<div class="warn"><b>まだ送れていない写真が${w.length}枚あります</b><br><button class="small" id="b-flush">もう一度送る</button></div>`:''}
  <h2>送ったレシート</h2><div class="card">${st.receipts.slice().sort((a,b)=>a.id<b.id?1:-1).slice(0,20).map(recRow).join('')||'まだありません。上のボタンから撮ってください。'}</div>`;
 },
 sale(){
  main.innerHTML=`<h2>売上を入れる</h2><div class="card"><label for="s-date">日付</label><input type="date" id="s-date" value="${st.today}"><label>売ったもの</label><div class="pick" data-pick="product">${st.lists.products.map(p=>`<button type="button" aria-pressed="${p===saleForm.product}" data-v="${esc(p)}">${esc(pname(p,st.today))}</button>`).join('')}</div>
  <label for="s-gross">金額（税込）</label><input id="s-gross" inputmode="numeric"><label>受け取り方</label>${pick('salePay',st.lists.salePays,saleForm.pay)}<label for="s-memo">メモ（なくてもよい）</label><input id="s-memo"><p><button class="go" id="b-sale" style="width:100%">記録する</button></p></div>
- <h2>${+ym.slice(5)}月の売上 ${yen(st.summary.sales)}</h2><div class="card">${st.sales.slice().sort((a,b)=>a.id<b.id?1:-1).map(s=>`<div class="row"><span>${md(s.date)} ${esc(pname(s.product,s.date))}${mark(s)}<br><span class="sub">${esc(s.pay)} ${esc(s.memo)}</span></span><span class="num">${yen(s.gross)}<br><button class="small" data-fix="sales" data-id="${s.id}">直す</button></span></div>`).join('')||'この月の売上はまだありません。'}</div>${month()}`;
+ <h2>${+ym.slice(5)}月の売上 ${yen(st.salesTotal)}</h2><div class="card">${st.sales.slice().sort((a,b)=>a.id<b.id?1:-1).map(s=>`<div class="row"><span>${md(s.date)} ${esc(pname(s.product,s.date))}${mark(s)}<br><span class="sub">${esc(s.pay)} ${esc(s.memo)}</span></span><span class="num">${yen(s.gross)}<br><button class="small" data-fix="sales" data-id="${s.id}">直す</button></span></div>`).join('')||'この月の売上はまだありません。'}</div>${month()}`;
 },
 cash(){
  const c=st.cash,last=c.checks.slice().sort((a,b)=>a.date<b.date?1:-1)[0];
  main.innerHTML=`<div class="card"><span class="sub">帳簿の現金残高</span><div class="big num" style="text-align:left">${yen(c.balance)}</div><div class="row"><span>はじめの金額 ${yen(st.opening.amount)}<br><span class="sub">${st.opening.date?st.opening.date.replace(/-/g,'/')+' から':'まだ決めていません'}</span></span><button class="small" data-fix="opening">${st.opening.date?'直す':'決める'}</button></div>${c.before?`<div class="warn">始める日より前の記録が${c.before}件あり、出納帳に出していません。出すときは「はじめの金額」の日付を早めてください。</div>`:''}${c.unknown?`<div class="warn">金額がまだわからない現金のレシートが${c.unknown}枚あります。その分は引かれていません。</div>`:''}</div>
  <h2>入金・出金を入れる</h2><div class="card"><p class="sub">売上の画面で入れた現金と、現金払いのレシートは自動で入ります。ここにはそれ以外を入れます。</p>${pick('moveKind',st.lists.moves,moveKind)}<div class="two"><div><label for="m-date">日付</label><input type="date" id="m-date" value="${st.today}"></div><div><label for="m-amt">金額</label><input id="m-amt" inputmode="numeric"></div></div><label for="m-memo">何のお金か</label><input id="m-memo" placeholder="例 銀行に預けた、パート給与"><p><button class="go" id="b-move" style="width:100%">記録する</button></p></div>
- <h2>現金出納帳 ${+ym.slice(5)}月</h2>${month()}<div class="card" style="margin-top:12px">${c.rows.map(r=>{const x=st[r.t].find(y=>y.id===r.id)||{},can=r.t!=='receipts'||x.status==='未処理';return `<div class="row"><span>${md(r.date)} ${esc(r.label)}${mark(x)}<br><span class="sub">${esc(r.note)}</span></span><span class="num"><b>${r.amount>0?'入 ':'出 '}${yen(Math.abs(r.amount))}</b><br><span class="sub">残高 ${yen(r.balance)}</span> ${can?`<button class="small" data-fix="${r.t}" data-id="${r.id}">直す</button>`:st.role==='admin'?`<button class="small" data-edit="${r.id}">直す</button>`:''}</span></div>`}).join('')||'この月の記録はまだありません。'}</div>
+ <h2>現金出納帳 ${+ym.slice(5)}月</h2>${month()}<div class="card" style="margin-top:12px">${c.rows.map(r=>{const x=st[r.t].find(y=>y.id===r.id)||{},can=r.t!=='receipts'||x.status==='未処理';return `<div class="row"><span>${md(r.date)} ${esc(r.label)}${mark(x)}<br><span class="sub">${esc(r.note)}</span></span><span class="num"><b>${r.amount>0?'入 ':'出 '}${yen(Math.abs(r.amount))}</b><br><span class="sub">残高 ${r.balance===null?'は送ったあとに出ます':yen(r.balance)}</span> ${can?`<button class="small" data-fix="${r.t}" data-id="${r.id}">直す</button>`:st.role==='admin'?`<button class="small" data-edit="${r.id}">直す</button>`:''}</span></div>`}).join('')||'この月の記録はまだありません。'}</div>
  ${st.role==='admin'?`<details class="card"><summary>実際の現金と合っているか確かめる</summary><div class="two"><div><label for="c-date">日付</label><input type="date" id="c-date" value="${st.today}"></div><div><label for="c-amt">数えた金額</label><input id="c-amt" inputmode="numeric"></div></div><p><button class="go" id="b-count">くらべる</button></p>${last?`<div class="${last.diff?'warn':''}">${md(last.date)}：実際 ${yen(last.actual)}／帳簿 ${yen(last.book)}<br><b>${last.diff?'ずれ '+yen(last.diff):'ぴったりです'}</b></div>`:''}</details>`:''}`;
 },
 sum(){
  const s=st.summary,wait=st.receipts.filter(r=>r.status==='未処理'||r.status==='要確認').length;
  const tbl=o=>Object.entries(o).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<div class="row"><span>${esc(k)}</span><span class="num">${yen(v)}</span></div>`).join('')||'まだありません。';
- main.innerHTML=`${month()}<h2>${+ym.slice(5)}月のまとめ</h2>${wait?`<div class="warn">処理待ち・質問中のレシートが${wait}枚あり、下の数字に入っていません。</div>`:''}
+ main.innerHTML=`${month()}<h2>${+ym.slice(5)}月のまとめ</h2>${st.wait.length?'<div class="warn">まだ送っていない記録は、下の数字に入っていません。</div>':''}${wait?`<div class="warn">処理待ち・質問中のレシートが${wait}枚あり、下の数字に入っていません。</div>`:''}
  <div class="two"><div class="card"><span class="sub">売上</span><div class="big">${yen(s.sales)}</div></div><div class="card"><span class="sub">経費</span><div class="big">${yen(s.cost)}</div></div></div>
  <div class="card"><h3>消費税</h3><div class="row"><span>売上で預かった分</span><span class="num">${yen(s.salesTax)}</span></div><div class="row"><span>買い物で払った分</span><span class="num">${yen(s.tax)}</span></div><div class="row"><span>そのうち引ける分（一般課税）</span><b class="num">${yen(s.credit)}</b></div></div>
  <div class="card"><h3>売上の内訳</h3>${tbl(s.byProduct)}</div><div class="card"><h3>経費の内訳</h3>${tbl(s.byAccount)}</div>
@@ -143,11 +230,11 @@ async cmp(){
  ${r.gaps.costs.length||r.gaps.sales.length?`<div class="err"><b>まだ判断に使えません。</b>${r.gaps.costs.length?'<br>経費の記録がない月：'+r.gaps.costs.join('・')+'月（一般課税が実際より不利に出ます）':''}${r.gaps.sales.length?'<br>売上の記録がない月：'+r.gaps.sales.join('・')+'月':''}</div>`:''}
  ${r.forecast?show('1年の見込み',r.forecast,`${r.asOf}月までの記録（${r.forecast.months}か月分）の平均で、残りの月を埋めた概算です。季節の増減は入りません。`):'<div class="card">1か月分の記録がたまると、1年の見込みが出ます。</div>'}
  ${show('今までの記録だけで計算',r.actual,'確定したレシートと売上だけを使っています。')}
- <div class="card"><h3>計算の前提</h3><p class="sub">売上税額・仕入税額とも割戻し計算、課税売上割合95%以上、10%の売上は第3種（農業で食品以外を売る場合の70%）としています。2年前の課税売上が5,000万円を超える年は、簡易課税を選べません。中間納付は差し引いていません。申告前に税務署か税理士へ確認してください。</p></div>`;
+ <div class="card"><h3>計算の前提</h3><p class="sub">売上税額・仕入税額とも割戻し計算、課税売上割合95%以上、10%の売上は第3種（70%）としています。2年前の課税売上が5,000万円を超える年は、簡易課税を選べません。中間納付は差し引いていません。申告前に税務署か税理士へ確認してください。</p></div>`;
 }};
 function recRow(r){return `<div class="row"><span>${TAG[r.status]} ${md(r.date||r.shotDate)} ${esc(r.vendor||r.memo||'レシート')}${mark(r)}${r.calc?`<br><span class="sub">${taxLine(r.calc)}</span>`:''}</span><span class="num">${r.lines?yen(r.total):r.guess?yen(r.guess):'金額なし'}<br>${r.status==='未処理'?`<button class="small" data-fix="receipts" data-id="${r.id}">直す</button> `:st.role==='admin'&&r.lines?`<button class="small" data-edit="${r.id}">直す</button> `:''}<button class="small" data-photo="${r.id}">写真</button></span></div>`}
 
-async function photo(id,into){const p=await call('photo',{id});const bin=Uint8Array.from(atob(p.data),c=>c.charCodeAt(0)),u=URL.createObjectURL(new Blob([bin],{type:p.mime}));into.innerHTML=p.mime==='application/pdf'?`<a href="${u}" target="_blank" download="${esc(id)}.pdf">PDFを開く</a>`:`<img class="photo" alt="レシートの写真" src="${u}">`}
+async function photo(id,into){const p=await tx('readonly',(s,q)=>q.get(id)).catch(()=>null)||await call('photo',{id});const bin=Uint8Array.from(atob(p.data),c=>c.charCodeAt(0)),u=URL.createObjectURL(new Blob([bin],{type:p.mime}));into.innerHTML=p.mime==='application/pdf'?`<a href="${u}" target="_blank" download="${esc(id)}.pdf">PDFを開く</a>`:`<img class="photo" alt="レシートの写真" src="${u}">`}
 const closeBtn='<p style="text-align:right;margin:0 0 8px"><button class="small" data-close>閉じる</button></p>';
 const lineHtml=l=>`<div><select aria-label="科目" data-f="account">${st.lists.accounts.map(a=>`<option ${a===l.account?'selected':''}>${a}</option>`).join('')}</select><input aria-label="内容" data-f="desc" placeholder="内容" value="${esc(l.desc)}"><select aria-label="税率" data-f="rate">${[10,8,1,0].map(x=>`<option value="${x}" ${x===l.rate?'selected':''}>${x?x+'%':'なし'}</option>`).join('')}</select><input aria-label="税込金額" data-f="gross" inputmode="numeric" placeholder="税込" value="${l.gross??''}"><input aria-label="事業割合（%）" data-f="biz" inputmode="numeric" title="事業で使う割合%" value="${l.biz??100}"><button class="small danger" data-rmline>×</button></div>`;
 function edit(id){const r=st.receipts.find(x=>x.id===id),d=$('#dlg');
@@ -155,9 +242,13 @@ function edit(id){const r=st.receipts.find(x=>x.id===id),d=$('#dlg');
  <div class="two"><div><label for="e-date">日付</label><input type="date" id="e-date" value="${esc(r.date||r.shotDate)}"></div><div><label for="e-total">合計（税込）</label><input id="e-total" inputmode="numeric" value="${r.lines?r.total:r.guess||''}"></div></div><label for="e-vendor">店名</label><input id="e-vendor" value="${esc(r.vendor)}">
  <div class="two"><div><label for="e-inv">登録番号</label><input id="e-inv" value="${esc(r.invoiceNo)}" placeholder="T＋13桁"></div><div><label for="e-pay">払い方</label><select id="e-pay">${st.lists.pays.map(p=>`<option ${p===r.pay?'selected':''}>${p}</option>`).join('')}</select></div></div>
  <label style="display:flex;gap:10px"><input type="checkbox" id="e-free" ${r.invoice==='不要'?'checked':''}> 帳簿の記録だけで控除できる取引（自販機・3万円未満の電車やバスなど）</label>
- <label>内訳（科目・内容・税率・税込金額・事業割合%）</label><div class="lines">${(r.lines||[{account:'飼料費',rate:10}]).map(lineHtml).join('')}</div><button class="small" id="b-line">内訳を増やす</button><label for="e-note">メモ</label><input id="e-note" value="${esc(r.note)}">
+ <label>内訳（科目・内容・税率・税込金額・事業割合%）</label><div class="lines">${(r.lines||[{account:st.lists.accounts[0],rate:10}]).map(lineHtml).join('')}</div><button class="small" id="b-line">内訳を増やす</button><label for="e-note">メモ</label><input id="e-note" value="${esc(r.note)}">
  <p class="two"><button class="danger" id="b-excl">対象外にする</button><button class="go" id="b-save">確定する</button></p></div></div>`;
  d.showModal();photo(id,$('#e-photo')).catch(e=>{$('#e-photo').textContent=e.message})}
+const rec=(t,id)=>{const x=st[t].find(r=>r.id===id);if(!x)throw new Error('記録が見つかりません。「更新」を押してください。');const o=Object.assign({},x);delete o.wait;return o};
+const must=(v,m)=>{if(!v)throw new Error(m)};
+async function saveSale(x,prev,msg){must(x.date,'日付を入れてください');must(x.product,'売ったものを選んでください');must(x.gross>0,'金額を入れてください');return submit({fn:'addSale',args:x,t:'sales',id:x.id,prev,next:Object.assign({},prev,x)},x.date,msg)}
+async function saveMove(x,prev,msg){must(x.date,'日付を入れてください');must(x.amount>0,'金額を入れてください');must(x.memo,'何のお金か、メモに書いてください');return submit({fn:'addMove',args:x,t:'moves',id:x.id,prev,next:Object.assign({},prev,x)},x.date,msg)}
 // 入力したものを後から直す小さな画面
 function fix(t,id){const o=st.opening,x=t==='opening'?{date:o.date||st.today.slice(0,4)+'-01-01',amount:o.amount}:st[t].find(r=>r.id===id);if(!x)return toast('この記録は表示中の月にありません',true);
  const opt=(l,c)=>(l.includes(c)?l:[c,...l]).map(v=>`<option value="${esc(v)}" ${v===c?'selected':''}>${esc(pname(v,x.date||''))}</option>`).join('');
@@ -176,37 +267,44 @@ const val=s=>$(s).value.trim();
 const amount=s=>{const n=num(val(s));if(isNaN(n))throw new Error('金額を数字で入れてください');return n};
 
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const D=b.dataset;
- if(D.tab){tab=D.tab;scrollTo(0,0);return draw().catch(x=>toast(x.message,true))}
+ if(D.tab){tab=D.tab;scrollTo(0,0);return draw().catch(x=>{main.innerHTML=`<div class="err">${esc(x.message)}</div>`})}
  if(D.v!==undefined){const p=b.parentNode;p.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));const n=p.dataset.pick;if(n==='pay')pay=D.v;if(n==='product')saleForm.product=D.v;if(n==='salePay')saleForm.pay=D.v;if(n==='moveKind')moveKind=D.v;return}
  if(D.close!==undefined)return $('#dlg').close();
  if(D.photo){const d=$('#dlg');d.innerHTML=closeBtn+'<div id="ph">読み込んでいます…</div>';d.showModal();return photo(D.photo,$('#ph')).catch(x=>{$('#ph').textContent=x.message})}
  if(D.edit)return edit(D.edit);
  if(D.fix)return fix(D.fix,D.id);
  if(D.rmline!==undefined)return b.parentNode.remove();
- if(D.del){if(confirm('この記録を取り消しますか？'))run(async()=>{await call('remove',{table:D.del,id:D.id});$('#dlg').close();await load()},'取り消しました');return}
- if(D.answer)return run(async()=>{await call('answer',{id:D.answer,answer:val('#a-'+D.answer)});await load()},'答えを送りました');
+ if(D.del){if(confirm('この記録を取り消しますか？'))run(async()=>{await submit({fn:'remove',args:{table:D.del,id:D.id},t:D.del,id:D.id,prev:rec(D.del,D.id),next:null},'','取り消しました')});return}
+ if(D.answer)return run(async()=>{const answer=val('#a-'+D.answer);if(!answer)throw new Error('答えを入れてください');await submit({fn:'answer',args:{id:D.answer,answer},t:'receipts',id:D.answer,prev:null,next:{answer}},'','答えを送りました')});
+ if(D.drop){if(confirm('この記録を送るのをやめて、携帯から消しますか？'))run(async()=>{await tx('readwrite',(o,q)=>{q.delete(D.drop);o.openCursor().onsuccess=e=>{const c=e.target.result;if(c){if(c.value.id===D.drop&&!c.value.sentAt)c.delete();c.continue()}}});await show()},'消しました');return}
  if(D.apply){const s=b.closest('section'),ids=[...s.querySelectorAll('input:checked')].map(x=>x.dataset.id);return run(async()=>{const r=await call('adminApply',{name:s.dataset.file,ids});await load();toast(r.applied+'件を反映しました'+(r.left?`（残り${r.left}件）`:''))})}
  const A={
- reload:()=>run(load,'最新にしました'),'b-cam':()=>$('#cam').click(),'b-pick':()=>$('#pickFile').click(),'b-cancel':()=>{files=[];draw()},
- 'b-send':()=>run(async()=>{const g=$('#guess')&&val('#guess')?amount('#guess'):null,memo=val('#memo'),shot=val('#shot');if(!shot)throw new Error('レシートの日付を入れてください');b.disabled=true;b.textContent='送っています…';try{const n=files.length;while(files.length){const it=Object.assign({id:newId('R'),pay,memo,guess:g,shotDate:shot},await shrink(files[0]));await q('readwrite',s=>s.put(it));files.shift()}const left=await flush();if(left)toast('送れなかった写真を携帯に残しました。あとで「もう一度送る」を押してください。（'+flushErr+'）',true);else toast(n+'枚を送りました');if(left)await draw();else await saved(shot)}finally{if(b.isConnected){b.disabled=false;b.textContent='送る'}}}),
- 'b-flush':()=>run(async()=>{const l=await flush();if(l)throw new Error('まだ送れません。'+flushErr);await load()},'送りました'),
- 'b-sale':()=>run(async()=>{if(!saleForm.product)throw new Error('売ったものを選んでください');await call('addSale',{id:b.dataset.rid||(b.dataset.rid=newId('S')),date:val('#s-date'),product:saleForm.product,pay:saleForm.pay,gross:amount('#s-gross'),memo:val('#s-memo')});await saved(val('#s-date'))},'売上を記録しました'),
+ reload:()=>run(async()=>{if(!base)return start();await Promise.race([sync(),wait(15000)]);if(await load())toast('最新にしました')}),'b-sync':()=>run(async()=>{await Promise.race([sync(),wait(30000)]);if(await load()&&!st.wait.length)toast('送りました')}),'b-cam':()=>$('#cam').click(),'b-pick':()=>$('#pickFile').click(),'b-cancel':()=>{files=[];draw()},
+ 'b-send':()=>run(async()=>{const g=$('#guess')&&val('#guess')?amount('#guess'):null,memo=val('#memo'),shot=val('#shot');if(!shot)throw new Error('レシートの日付を入れてください');b.disabled=true;b.textContent='送っています…';try{const ns=[],n=files.length;while(files.length){const it=Object.assign({id:newId('R'),pay,memo,guess:g,shotDate:shot},await shrink(files[0]));
+  try{ns.push(await tx('readwrite',(o,q)=>{q.put({id:it.id,mime:it.mime,data:it.data});return o.add(recOp(it))}))}catch(e){await call('addReceipt',it)}files.shift()}
+  const r=ns.length?await sent(ns,30000):{};if(r.left){await show();toast('写真を携帯に残しました。電波が戻ると自動で送ります。')}else{ym=shot.slice(0,7);await load();toast(n+'枚を送りました')}}finally{if(b.isConnected){b.disabled=false;b.textContent='送る'}}}),
+ 'b-sale':()=>run(()=>saveSale({id:b.dataset.rid||(b.dataset.rid=newId('S')),date:val('#s-date'),product:saleForm.product,pay:saleForm.pay,gross:amount('#s-gross'),memo:val('#s-memo')},null,'売上を記録しました')),
  'b-count':()=>run(async()=>{await call('addCount',{date:val('#c-date'),amount:amount('#c-amt')});await load()},'記録しました'),
- 'b-move':()=>run(async()=>{await call('addMove',{id:b.dataset.rid||(b.dataset.rid=newId('M')),date:val('#m-date'),kind:moveKind,amount:amount('#m-amt'),memo:val('#m-memo')});await saved(val('#m-date'))},'記録しました'),
+ 'b-move':()=>run(()=>saveMove({id:b.dataset.rid||(b.dataset.rid=newId('M')),date:val('#m-date'),kind:moveKind,amount:amount('#m-amt'),memo:val('#m-memo')},null,'記録しました')),
  'b-cmp':()=>run(async()=>{cmp={year:amount('#p-year'),extra:val('#p-extra')?amount('#p-extra'):0};await draw()}),
  'f-save':()=>run(async()=>{const f=$('#f-form').dataset,d=val('#f-date'),n=val('#f-amt')?amount('#f-amt'):0;
-  if(f.t==='opening')await call('setOpening',{date:d,amount:n});
-  if(f.t==='sales')await call('addSale',{id:f.id,date:d,gross:n,product:val('#f-kind'),pay:val('#f-pay'),memo:val('#f-memo')});
-  if(f.t==='moves')await call('addMove',{id:f.id,date:d,amount:n,kind:val('#f-kind'),memo:val('#f-memo')});
-  if(f.t==='receipts')await call('fixReceipt',{id:f.id,shotDate:d,guess:n,pay:val('#f-pay'),memo:val('#f-memo')});
-  $('#dlg').close();if(f.t==='opening')await load();else await saved(d)},'直しました'),
- 'b-line':()=>$('.lines').insertAdjacentHTML('beforeend',lineHtml({account:'飼料費',rate:10})),
+  if(f.t==='opening'){await call('setOpening',{date:d,amount:n});$('#dlg').close();await load();return toast('直しました')}
+  const old=rec(f.t,f.id),x={id:f.id,date:d,memo:val('#f-memo')},done='直しました';
+  if(f.t==='sales')return saveSale(Object.assign(x,{gross:n,product:val('#f-kind'),pay:val('#f-pay')}),old,done);
+  if(f.t==='moves')return saveMove(Object.assign(x,{amount:n,kind:val('#f-kind')}),old,done);
+  if(!d)throw new Error('日付を入れてください');const a={id:f.id,shotDate:d,guess:n,pay:val('#f-pay'),memo:x.memo};
+  return submit({fn:'fixReceipt',args:a,t:'receipts',id:f.id,prev:old,next:Object.assign({},old,a)},d,done)}),
+ 'b-line':()=>$('.lines').insertAdjacentHTML('beforeend',lineHtml({account:st.lists.accounts[0],rate:10})),
  'b-excl':()=>{if(confirm('このレシートを帳簿の対象外にしますか？'))run(async()=>{await call('adminSave',{id:$('#e-form').dataset.id,exclude:true});$('#dlg').close();await load()},'対象外にしました')},
  'b-save':()=>run(async()=>{const rec={date:val('#e-date'),vendor:val('#e-vendor'),total:amount('#e-total'),invoiceNo:val('#e-inv').normalize('NFKC').replace(/[-\s]/g,'').toUpperCase(),invoice:$('#e-free').checked?'不要':'',pay:val('#e-pay'),note:val('#e-note')};rec.lines=[...document.querySelectorAll('.lines>div')].map(d=>{const f=k=>d.querySelector(`[data-f=${k}]`).value.trim(),o={account:f('account'),desc:f('desc'),rate:+f('rate'),gross:num(f('gross'))};if(f('biz')!=='100')o.biz=num(f('biz'));if(isNaN(o.gross)||isNaN(o.biz??0))throw new Error('内訳の金額と割合を数字で入れてください');return o});await call('adminSave',{id:$('#e-form').dataset.id,rec});$('#dlg').close();await load()},'確定しました')};
  if(A[b.id])A[b.id]()});
 for(const s of ['#cam','#pickFile'])$(s).addEventListener('change',e=>{files=files.concat([...e.target.files]);e.target.value='';if(files.length)draw().then(()=>$('#ready').scrollIntoView({block:'center'}))});
-document.addEventListener('change',e=>{if(e.target.id==='ym'&&e.target.value){ym=e.target.value;run(load)}});
-const start=()=>load().then(async()=>{if((await queued()).length&&!await flush())load()}).catch(e=>{main.innerHTML=`<div class="err">${esc(e.message)}</div>`+(GAS?'':'<button id="b-relink">リンクを入れ直す</button>')});
+document.addEventListener('change',e=>{if(e.target.id==='ym'&&e.target.value){ym=e.target.value;run(()=>load())}});
+const fail=e=>{main.innerHTML=`<div class="err">${esc(e.message)}</div>`+(GAS?'':'<button id="b-relink">リンクを入れ直す</button>')};
+// 前回の内容があればすぐに出し、裏で送信と更新をする
+async function start(){navigator.storage?.persist?.().catch(()=>{});try{const c=!GAS&&JSON.parse(keep.get('last')||'null');
+ if(c&&c.v===2){base=c;base.today=jst();await show();ym='';return refresh()}
+ if(await load()&&st.wait.length)refresh()}catch(e){fail(e)}}
 function link(s){const m=/#c=([\w-]+)\.([\w-]+)$/.exec(s.trim());if(!m)return false;const v=m[1]+'.'+m[2];if(localStorage.getItem('jikka.link')!==v){localStorage.setItem('jikka.link',v);localStorage.removeItem('jikka.last')}return true}
 // iPhoneはホーム画面のアプリとSafariで保存場所が別。鍵付きのURLのまま追加させ、貼り直しをなくす
 const IOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(/Mac/.test(navigator.platform)&&navigator.maxTouchPoints>1),INAPP=navigator.standalone||matchMedia('(display-mode: standalone)').matches;
@@ -218,8 +316,8 @@ document.addEventListener('click',e=>{const i=e.target.id;if(i==='b-relink')askL
 function boot(){if(GAS)return google.script.url.getLocation(l=>{KEY=(l.parameter&&l.parameter.k)||'';start()});
  if(link(location.hash)){if(!IOS)history.replaceState(null,'',location.pathname);else if(!INAPP&&!$('#ios'))$('header').insertAdjacentHTML('afterend','<div class="warn" id="ios" style="margin:0;border-radius:0">共有ボタン（□に↑）→「ホーム画面に追加」で、アイコンから開けるようになります。</div>')}
  const c=(localStorage.getItem('jikka.link')||'').split('.');if(c.length!==2)return askLink();
- API=c[0]==='dev'?'/api':'https://script.google.com/macros/s/'+c[0]+'/exec';KEY=c[1];st=null;start()}
-if(!GAS&&'serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+ API=c[0]==='dev'?'/api':'https://script.google.com/macros/s/'+c[0]+'/exec';KEY=c[1];st=base=null;off=false;ym='';start()}
+if(!GAS&&'serviceWorker' in navigator){if(navigator.serviceWorker.controller)navigator.serviceWorker.addEventListener('controllerchange',()=>{if(idle())location.reload()});navigator.serviceWorker.register('sw.js').catch(()=>{})}
 addEventListener('hashchange',()=>{if(!GAS&&/^#c=/.test(location.hash))boot()});
 boot();
 </script>
