@@ -372,7 +372,7 @@ async tb(){
  main.innerHTML=`<h2>試算表</h2>${ctl()}${t.ok?'':'<div class="err">借方と貸方の合計が合っていません。この画面をClaudeに見せてください。</div>'}
  ${T(`もうけ（${bk.year}年1月〜${m}月）`,[m+'月だけ','1月から'],t.income.rows.map(r=>row(r,P)).join('')+tot('収入の計',t.income,P)+t.cost.rows.map(r=>row(r,P)).join('')+tot('経費の計',t.cost,P)+tot('差引のもうけ',t.profit,P))}
  ${T(`財産と借り（${m}月末）`,['年のはじめ',m+'月末'],t.asset.rows.map(r=>row(r,B)).join('')+tot('資産の計',t.asset,B)+t.debt.rows.map(r=>row(r,B)).join('')+tot('今年のもうけ',{open:0,close:t.profit.total},B)+tot('負債・資本の計',{open:t.debt.open,close:t.debt.close+t.profit.total},B))}
- <p class="sub">科目を押すと元帳が開きます。金額は税込です。減価償却、棚卸し、年末の未払いなどの決算の整理は、まだ入っていません。${t.asset.rows.some(r=>r.a==='資金移動'&&r.close)?'<br>「資金移動」に残高があるときは、現金と通帳のどちらか片方しか入っていません。':''}${st.opening.date.slice(5)>'01-01'&&st.opening.date.slice(0,4)===String(bk.year)?`<br>現金の「はじめの金額」が${md(st.opening.date)}からなので、それより前の現金の動きは「元入金」で受けています。1月1日の金額にすると、現金で出ます。`:''}</p>`;
+ <p class="sub">科目を押すと元帳が開きます。金額は税込です。減価償却、棚卸し、年末の未払いなどの決算の整理は、まだ入っていません。${t.asset.rows.some(r=>r.a==='資金移動'&&r.close)?'<br>「資金移動」に残高があるときは、現金と通帳のどちらか片方しか入っていません。':''}${st.opening.date.slice(5)>'01-01'&&st.opening.date.slice(0,4)===String(bk.year)?`<br>現金の「はじめの金額」が${md(st.opening.date)}からなので、それより前の現金の動きは「元入金」で受けています。1月1日の金額にすると、現金で出ます。`:''}</p>${GAS?'':`<p class="sub">${st.role==='admin'?'<b>管理用</b>のリンクで開いています。':'<b>実家用</b>のリンクで開いています（見るだけ。取込と修正は管理用で行います）。'} <button class="small" id="b-relink">リンクを入れ直す</button></p>`}`;
 }};
 // ---- 会計ソフトモードの部品 ----
 const plain=v=>(v<0?'−':'')+Math.abs(v).toLocaleString('ja-JP');
@@ -518,18 +518,23 @@ const fail=e=>{main.innerHTML=`<div class="err">${esc(e.message)}</div>`+(GAS?''
 async function start(){navigator.storage?.persist?.().catch(()=>{});try{const c=!GAS&&JSON.parse(keep.get('last')||'null');
  if(c&&c.v===2){base=c;base.today=jst();await show();ym='';return refresh()}
  if(await load()&&st.wait.length)refresh()}catch(e){fail(e)}}
-function link(s){const m=/#c=([\w-]+)\.([\w-]+)$/.exec(s.trim());if(!m)return false;const v=m[1]+'.'+m[2];if(localStorage.getItem('jikka.link')!==v){localStorage.setItem('jikka.link',v);localStorage.removeItem('jikka.last')}return true}
+let relinked=false;
+// アプリ用のリンク、script.google.com の ?k= 付きURL、鍵だけ（接続先を覚えているとき）のどれでも受け付ける
+function link(s){try{s=decodeURIComponent(s)}catch(e){}s=s.trim();const id=(localStorage.getItem('jikka.link')||'').split('.')[0],k=/^\??(?:k=)?([0-9a-f]{32})$/.exec(s),
+ m=/#c=([\w-]+)\.(?:.*k=)?([\w-]+)$/.exec(s)||/\/macros\/s\/([\w-]+)\/exec.*[?&]k=([\w-]+)$/.exec(s)||(id&&k&&[0,id,k[1]]);if(!m)return false;const v=m[1]+'.'+m[2];relinked=localStorage.getItem('jikka.link')!==v;if(localStorage.getItem('jikka.link')!==v){localStorage.setItem('jikka.link',v);localStorage.removeItem('jikka.last')}return true}
 // iPhoneはホーム画面のアプリとSafariで保存場所が別。鍵付きのURLのまま追加させ、貼り直しをなくす
 const IOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(/Mac/.test(navigator.platform)&&navigator.maxTouchPoints>1),INAPP=navigator.standalone||matchMedia('(display-mode: standalone)').matches;
 if(!GAS&&IOS)$('link[rel=manifest]')?.remove();
-function askLink(){main.innerHTML='<h2>はじめの設定</h2><div class="card"><label for="l-url">もらったリンクを貼ってください</label><input id="l-url" autocomplete="off"><p><button class="go" id="b-link">始める</button></p></div>'}
+function askLink(bad){const has=!!localStorage.getItem('jikka.link');main.innerHTML=`<h2>${has?'リンクを入れ直す':'はじめの設定'}</h2>${bad?'<div class="err">リンクの形が違うため、切り替えていません。最後まで入っているか確かめて、もう一度貼ってください。</div>':''}<div class="card"><label for="l-url">もらったリンクを貼ってください</label>${has?'<p class="sub">鍵（32文字）だけでも切り替えられます。</p>':''}<input id="l-url" autocomplete="off"><p><button class="go" id="b-link">始める</button></p></div>`;$('#l-url').focus()}
 let inst=null;const showInst=()=>{if($('#b-inst')||!inst)return;$('header>span').insertAdjacentHTML('afterbegin','<button class="small" id="b-inst">携帯に入れる</button>')};
 addEventListener('beforeinstallprompt',e=>{e.preventDefault();inst=e;showInst()});addEventListener('appinstalled',()=>{inst=null;$('#b-inst')?.remove()});
-document.addEventListener('click',e=>{const i=e.target.id;if(i==='b-relink')askLink();if(i==='b-link'){if(link(val('#l-url')))boot();else toast('リンクの形が違います。最後まで貼ってください。',true)}if(i==='b-inst'&&inst){inst.prompt();inst=null;e.target.remove()}});
-function boot(){if(GAS)return google.script.url.getLocation(l=>{KEY=(l.parameter&&l.parameter.k)||'';start()});
- if(link(location.hash)){if(!IOS)history.replaceState(null,'',location.pathname);else if(!INAPP&&!$('#ios'))$('header').insertAdjacentHTML('afterend','<div class="warn" id="ios" style="margin:0;border-radius:0">共有ボタン（□に↑）→「ホーム画面に追加」で、アイコンから開けるようになります。</div>')}
+document.addEventListener('click',e=>{const i=e.target.id;if(i==='b-relink')askLink();if(i==='b-link'){const h=location.hash;if(link(val('#l-url'))){if(/^#c=/.test(h))localStorage.setItem('jikka.skip',h);boot()}else toast('リンクの形が違います。最後まで貼ってください。',true)}if(i==='b-inst'&&inst){inst.prompt();inst=null;e.target.remove()}});
+function boot(){if(GAS)return google.script.url.getLocation(l=>{KEY=(l.parameter&&l.parameter.k)||'';if(!KEY){main.innerHTML='<div class="err">このURLには鍵が付いていません。もらったリンクから開いてください。</div>';return}start()});
+ // iPhoneはアイコンのURLに前の鍵が残る。入れ直した後は、そのURLの鍵を使わない
+ if(location.hash&&location.hash===localStorage.getItem('jikka.skip'));else if(link(location.hash)){if(!IOS)history.replaceState(null,'',location.pathname);else if(!INAPP&&!$('#ios'))$('header').insertAdjacentHTML('afterend','<div class="warn" id="ios" style="margin:0;border-radius:0">共有ボタン（□に↑）→「ホーム画面に追加」で、アイコンから開けるようになります。</div>')}
+ else if(/^#c=/.test(location.hash)){history.replaceState(null,'',location.pathname);return askLink(true)}
  const c=(localStorage.getItem('jikka.link')||'').split('.');if(c.length!==2)return askLink();
- API=c[0]==='dev'?'/api':'https://script.google.com/macros/s/'+c[0]+'/exec';KEY=c[1];st=base=null;off=false;ym='';start()}
+ API=c[0]==='dev'?'/api':'https://script.google.com/macros/s/'+c[0]+'/exec';KEY=c[1];st=base=null;off=false;ym='';start().then(()=>{if(relinked&&st&&st.role){relinked=false;toast((st.role==='admin'?'管理用':'実家用')+'のリンクで開きました')}})}
 if(!GAS&&'serviceWorker' in navigator){if(navigator.serviceWorker.controller)navigator.serviceWorker.addEventListener('controllerchange',()=>{if(idle())location.reload()});navigator.serviceWorker.register('sw.js').catch(()=>{})}
 addEventListener('hashchange',()=>{if(!GAS&&/^#c=/.test(location.hash))boot()});
 boot();
