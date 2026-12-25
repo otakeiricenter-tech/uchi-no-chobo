@@ -9,7 +9,8 @@
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.6 "BIZ UDPGothic","Noto Sans JP","Yu Gothic UI",Meiryo,sans-serif;padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 header{background:var(--main);color:#fff;padding:calc(10px + env(safe-area-inset-top)) 16px 10px;display:flex;justify-content:space-between;align-items:center;gap:8px}
-header b{font-size:20px}
+header b{font-size:20px}header>span{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+body.acc{--main:#274b73;--bg:#eef1f5}
 main{max-width:720px;margin:0 auto;padding:16px}
 main.wide{max-width:1180px}
 nav{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--line);display:flex;overflow-x:auto;z-index:5;padding-bottom:env(safe-area-inset-bottom)}
@@ -63,17 +64,27 @@ dialog{border:0;border-radius:12px;padding:16px;width:min(1080px,96vw);max-heigh
 .review{display:grid;grid-template-columns:1fr}
 .lines>div{display:grid;grid-template-columns:1fr 1fr;gap:6px;border-top:1px solid var(--line);padding:8px 0}
 @media(min-width:900px){.review{grid-template-columns:1fr 1fr;gap:16px}.lines>div{grid-template-columns:2fr 2fr 1fr 1.4fr 1fr auto}}
+/* 会計ソフトモード */
+.ctl{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}.ctl>*{flex:1 1 130px;width:auto;min-width:0}.ctl .grow{flex:3 1 220px}
+.acc .book th{background:#dde6f0}.acc .book tbody tr[tabindex]:hover td{background:#f3f7fb}
+.book.jr td:nth-child(n+3){text-align:left}.book.jr td.num,.book td.num{text-align:right}
+.book.imp td:nth-child(n+3){text-align:left}.book.imp td.num{text-align:right}.book.imp select{min-width:230px;min-height:40px;font-size:15px}
+.book tr.hot td{background:var(--warnbg)}
+.book .side{display:none}.pcol{white-space:normal;min-width:8em}
+@media(max-width:700px){.pcol{display:none}.book .side{display:block}}
+.lines input[data-f=desc]{min-width:0}
 [hidden]{display:none!important}
 </style>
 <link rel="manifest" href="manifest.webmanifest"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="うちの帳簿"><meta name="theme-color" content="#17614a"><meta name="robots" content="noindex"><meta name="referrer" content="no-referrer"><link rel="icon" href="icons/192.png"><link rel="apple-touch-icon" href="icons/180.png"></head>
 <body>
-<header><b>うちの帳簿</b><button class="small" id="reload">更新</button></header>
+<header><b id="ttl">うちの帳簿</b><span><button class="small" id="b-day" hidden>普段の画面へ</button><button class="small" id="reload">更新</button></span></header>
 <div id="wait" hidden></div>
 <main id="main" aria-live="polite"><p>読み込んでいます…</p></main>
 <nav id="nav"></nav>
 <div id="toast" role="status" hidden></div>
 <dialog id="dlg"></dialog>
 <input type="file" id="cam" accept="image/*" capture="environment" hidden>
+<input type="file" id="csv" accept=".csv,text/csv" hidden>
 <input type="file" id="pickFile" accept="image/*,application/pdf" multiple hidden>
 <script>
 'use strict';
@@ -120,7 +131,92 @@ function overlay(b, list) {
   return s;
 }
 
-let KEY='',st=null,base=null,off=false,netErr='',tab='snap',ym='',files=[],pay='現金',busy=false,saleForm={product:'',pay:'現金'},moveKind='出金',cmp={};
+// 会計ソフトモードの集計。受け取った1年分の帳簿(bk)から、元帳・試算表・書き出し用CSVを作る。
+// 仕訳の行 p は {a:科目, s:補助, v:金額（借方が＋、貸方が−）}
+function groupsOf(bk) { var m = {}; bk.chart.forEach(function (x) { m[x.a] = x.g; }); return m; }
+function plusSide(g) { return g === '資産' || g === '経費' ? 1 : -1; } // 残高をプラスで見せる側
+function monthEnd(bk, m) { return bk.year + '-' + ('0' + m).slice(-2) + '-31'; }
+function otherSide(j, v) {
+  var n = []; j.p.forEach(function (e) { if ((e.v > 0) !== (v > 0) && n.indexOf(e.a) < 0) n.push(e.a); });
+  return n.length === 1 ? n[0] : n.length ? '諸口' : '';
+}
+// a:科目 s:補助（null なら全部） m:月（0なら1年）
+function ledgerOf(bk, a, s, m) {
+  var k = plusSide(groupsOf(bk)[a]), hit = function (e) { return e.a === a && (s === null || (e.s || '') === s); };
+  var bal = 0, rows = [], from = m ? bk.year + '-' + ('0' + m).slice(-2) + '-01' : '', to = monthEnd(bk, m || 12), dr = 0, cr = 0;
+  bk.open.forEach(function (e) { if (hit(e)) bal += e.v * k; });
+  var open = null;
+  bk.j.forEach(function (j) {
+    if (j.date > to) return;
+    if (open === null && j.date >= from) open = bal;
+    j.p.forEach(function (e) {
+      if (!hit(e)) return;
+      bal += e.v * k;
+      if (j.date < from) return;
+      if (e.v > 0) dr += e.v; else cr -= e.v;
+      rows.push({ j: j, date: j.date, memo: j.memo, m: e.m || '', other: otherSide(j, e.v), dr: e.v > 0 ? e.v : 0, cr: e.v < 0 ? -e.v : 0, balance: bal });
+    });
+  });
+  return { open: open === null ? bal : open, rows: rows, dr: dr, cr: cr, close: bal };
+}
+function trialOf(bk, m) {
+  var g = groupsOf(bk), x = {}, get = function (a) { return x[a] = x[a] || { a: a, g: g[a], open: 0, month: 0, total: 0 }; };
+  var to = monthEnd(bk, m), head = to.slice(0, 7);
+  bk.open.forEach(function (e) { get(e.a).open += e.v; });
+  bk.j.forEach(function (j) { if (j.date <= to) j.p.forEach(function (e) { var r = get(e.a); r.total += e.v; if (j.date.slice(0, 7) === head) r.month += e.v; }); });
+  var list = bk.chart.map(function (c) { return x[c.a]; }).filter(function (r) { return r && (r.open || r.month || r.total); });
+  var of = function (name) {
+    var k = plusSide(name), rows = list.filter(function (r) { return r.g === name; }).map(function (r) { return { a: r.a, open: r.open * k || 0, month: r.month * k || 0, total: r.total * k || 0, close: (r.open + r.total) * k || 0 }; });
+    var add = function (f) { return rows.reduce(function (t, r) { return t + r[f]; }, 0); };
+    return { rows: rows, open: add('open'), month: add('month'), total: add('total'), close: add('close') };
+  };
+  var o = { income: of('収入'), cost: of('経費'), asset: of('資産'), debt: of('負債') };
+  o.profit = { month: o.income.month - o.cost.month, total: o.income.total - o.cost.total };
+  o.ok = o.asset.close === o.debt.close + o.profit.total && o.asset.open === o.debt.open;
+  return o;
+}
+// マネーフォワードの仕訳帳CSV（27列）。CSVから取り込んだ仕訳は、書き戻すと二重になるので出さない
+var MF_HEAD = ['取引No', '取引日', '借方勘定科目', '借方補助科目', '借方部門', '借方取引先', '借方税区分', '借方インボイス', '借方金額(円)', '借方税額', '貸方勘定科目', '貸方補助科目', '貸方部門', '貸方取引先', '貸方税区分', '貸方インボイス', '貸方金額(円)', '貸方税額', '摘要', '仕訳メモ', 'タグ', 'MF仕訳タイプ', '決算整理仕訳', '作成日時', '作成者', '最終更新日時', '最終更新者'];
+function mfRows(bk) {
+  var g = groupsOf(bk), rows = [MF_HEAD], one = 0, skip = 0, n = 0;
+  function side(e) {
+    if (!e) return ['', '', '', '', '', '', '', ''];
+    var t = '対象外', inv = '';
+    if (e.r === 1) { t = '不明'; one++; } // 1%の税区分の正式名は未確認なので、決めつけない
+    else if (e.r) t = (g[e.a] === '収入' ? '課税売上 ' : '課税仕入 ') + (e.r === 8 ? '(軽)8%' : '10%');
+    if (e.r && g[e.a] !== '収入') inv = e.c === 100 || e.c === undefined ? '適格' : e.c ? e.c + '%控除' : '控除なし';
+    return [e.a, e.s || '', '', '', t, inv, Math.abs(e.v), ''];
+  }
+  bk.j.forEach(function (j) {
+    if (j.t === 'journals' && !j.man) { skip++; return; }
+    var d = j.p.filter(function (e) { return e.v > 0; }), c = j.p.filter(function (e) { return e.v < 0; }); n++;
+    for (var i = 0; i < Math.max(d.length, c.length); i++) {
+      var m = (d[i] && d[i].m) || (c[i] && c[i].m) || '';
+      rows.push([n, j.date.replace(/-/g, '/')].concat(side(d[i]), side(c[i]), [(j.memo + (m ? ' ' + m : '')).slice(0, 200), 'うちの帳簿:' + j.t + ':' + j.id, '', '', '', '', '', '', '']));
+    }
+  });
+  return { rows: rows, n: n, one: one, skip: skip };
+}
+function csvText(rows) { return rows.map(function (r) { return r.map(function (v) { v = String(v); return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }).join(','); }).join('\r\n') + '\r\n'; }
+// Shift_JIS に変える。変換表はブラウザの復号器から作る
+function toSjis(text) {
+  var t = new Map(), dec = new TextDecoder('shift_jis'), out = [], bad = [];
+  for (var b = 0xa1; b <= 0xdf; b++) t.set(dec.decode(new Uint8Array([b])), [b]);
+  for (var h = 0x81; h <= 0xfc; h++) {
+    if ((h >= 0xa0 && h <= 0xdf) || h === 0xed || h === 0xee || (h >= 0xf0 && h <= 0xf9)) continue;
+    for (var l = 0x40; l <= 0xfc; l++) { if (l === 0x7f) continue; var s = dec.decode(new Uint8Array([h, l])); if (Array.from(s).length === 1 && s !== '\uFFFD' && !t.has(s)) t.set(s, [h, l]); }
+  }
+  [['\u301c', 0x8160], ['\u2212', 0x817c], ['\u2014', 0x815c], ['\u2016', 0x8161]].forEach(function (x) { if (!t.has(x[0])) t.set(x[0], [x[1] >> 8, x[1] & 255]); });
+  Array.from(text).forEach(function (c) {
+    if (c.codePointAt(0) < 0x80) out.push(c.codePointAt(0));
+    else if (t.has(c)) out.push.apply(out, t.get(c));
+    else { if (bad.indexOf(c) < 0) bad.push(c); out.push(0x3f); }
+  });
+  return { bytes: new Uint8Array(out), bad: bad };
+}
+
+let KEY='',st=null,base=null,off=false,netErr='',tab='snap',ym='',files=[],pay='現金',busy=false,saleForm={product:'',pay:'現金'},moveKind='出金',cmp={},shotKind='レシート';
+let mode='day',bk=null,stale=true,by=0,bm=0,q='',only='',glKey='',csv=null; // 会計ソフトモード：bk=1年分の帳簿、by=年、bm=月（0は1年）
 const $=s=>document.querySelector(s),main=$('#main');
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const yen=n=>(n<0?'−':'')+Math.abs(n).toLocaleString('ja-JP')+'円';
@@ -145,7 +241,7 @@ const db=()=>new Promise((ok,ng)=>{const r=indexedDB.open('jikka',2);r.onblocked
  r.onupgradeneeded=e=>{const d=r.result,o=d.createObjectStore('ops',{keyPath:'n',autoIncrement:true}),p=d.createObjectStore('pics',{keyPath:'id'});
   if(e.oldVersion===1)r.transaction.objectStore('q').openCursor().onsuccess=v=>{const c=v.target.result;if(!c){d.deleteObjectStore('q');return}const a=c.value;p.put({id:a.id,mime:a.mime,data:a.data});o.add(recOp(a));c.continue()}}});
 async function tx(mode,f){const d=await db();try{return await new Promise((ok,ng)=>{const t=d.transaction(['ops','pics'],mode),r=f(t.objectStore('ops'),t.objectStore('pics'));t.oncomplete=()=>ok(r&&r.result);t.onerror=t.onabort=()=>ng(t.error||new Error('携帯に保存できませんでした'))})}finally{d.close()}}
-const recOp=a=>{const x={id:a.id,pay:a.pay,memo:a.memo||'',guess:a.guess||0,shotDate:a.shotDate};return{fn:'addReceipt',args:x,t:'receipts',id:a.id,prev:null,next:Object.assign({status:'未処理'},x)}};
+const recOp=a=>{const x={id:a.id,pay:a.pay,memo:a.memo||'',guess:a.guess||0,shotDate:a.shotDate};if(a.kind)x.kind=a.kind;return{fn:'addReceipt',args:x,t:'receipts',id:a.id,prev:null,next:Object.assign({status:'未処理'},x)}};
 const allOps=()=>tx('readonly',o=>o.getAll()).catch(()=>[]);
 const patch=(n,f)=>tx('readwrite',o=>{const r=o.get(n);r.onsuccess=()=>{if(r.result){f(r.result);o.put(r.result)}}});
 let syncing=null;
@@ -171,14 +267,14 @@ async function load(quiet){const at=tick();let s;
   if(!quiet){if(ym!==base.ym)toast('圏外のため、別の月は見られません。',true);else toast(e.message,true)}
   if(!quiet||idle())await show();else await quietShow();return false}
  if(base&&base.at>at)return true;
- off=false;s.at=at;base=s;if(!GAS)keep.set('last',JSON.stringify(s));
+ off=false;stale=true;s.at=at;base=s;if(!GAS)keep.set('last',JSON.stringify(s));
  await tx('readwrite',o=>{o.openCursor().onsuccess=e=>{const c=e.target.result;if(c){if(c.value.sentAt&&c.value.sentAt<=at)c.delete();c.continue()}}}).catch(()=>{});
  if(!quiet||idle())await show();else await quietShow();return true}
 const merge=async()=>{if(off)base.today=jst();st=overlay(base,await allOps());ym=st.ym};
 async function show(){await merge();await draw()}
 async function quietShow(){await merge();drawWait()}
 // 入力の途中なら画面を描き直さない
-const idle=()=>!busy&&!$('#dlg').open&&!files.length&&!['imp','cmp'].includes(tab)&&!/INPUT|SELECT/.test(document.activeElement?.tagName||'')&&!main.querySelector('details[open]')&&[...main.querySelectorAll('input')].every(i=>i.value===i.defaultValue);
+const idle=()=>mode==='day'&&!busy&&!$('#dlg').open&&!files.length&&!['imp','cmp'].includes(tab)&&!/INPUT|SELECT/.test(document.activeElement?.tagName||'')&&!main.querySelector('details[open]')&&[...main.querySelectorAll('input')].every(i=>i.value===i.defaultValue);
 let refreshing=null;
 const refresh=()=>refreshing||(refreshing=(async()=>{if(!base)return;await sync();await load(true)})().catch(fail).finally(()=>{refreshing=null}));
 addEventListener('online',()=>refresh());document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
@@ -186,14 +282,17 @@ setInterval(()=>{if(!document.hidden&&base&&st&&(off||st.wait.some(o=>!o.err)))r
 const opName=o=>{const x=o.next||o.prev||{},a=x.gross??x.amount??x.guess;return ({addSale:'売上',addMove:x.kind,addReceipt:'レシート',fixReceipt:'レシート',answer:'質問の答え',remove:'取り消し'}[o.fn]||'記録')+' '+md(x.date||x.shotDate)+' '+(x.memo||x.product||'')+(a?' '+yen(a):'')+(o.prev&&o.next&&o.fn!=='answer'?'（修正）':'')};
 function drawWait(){const w=$('#wait'),l=st?st.wait:[],open=w.querySelector('details')?.open;w.hidden=!l.length&&!off;if(w.hidden){w.innerHTML='';return}
  w.innerHTML=(off?'<div>通信できないため、前回の内容に手元の入力を足して出しています。</div>':'')+(l.length?`<details ${open||l.some(o=>o.err)?'open':''}><summary><b>まだ送っていない記録 ${l.length}件</b>（電波が戻ると自動で送ります）</summary>${l.map(o=>`<div class="row"><span>${esc(opName(o))}${o.err?`<div class="err">${esc(o.err)}</div>`:''}</span><button class="small danger" data-drop="${esc(o.id)}">やめる</button></div>`).join('')}</details>`:'')+'<button class="small" id="b-sync">今すぐ送る</button>'}
-const TABS=[['snap','撮る'],['sale','売上'],['cash','現金'],['sum','まとめ']],ADMIN=[['imp','取込'],['list','一覧'],['cmp','比較']];
-function nav(){const n=(st&&st.role==='admin'?TABS.concat(ADMIN):TABS);$('#nav').innerHTML=n.map(([k,l])=>`<button data-tab="${k}" aria-current="${k===tab}">${l}</button>`).join('')}
-async function draw(){if(st.v!==2){main.innerHTML='<div class="err">Google側のプログラムが古いままです。「コード.gs」を新しいものに貼り替え、「デプロイを管理」から新バージョンにしてください。</div>';return}nav();drawWait();main.className=['imp','list'].includes(tab)?'wide':'';await VIEWS[tab]()}
+const TABS=[['snap','撮る'],['sale','売上'],['cash','現金'],['sum','まとめ']],ACC=[['imp','取込'],['jr','仕訳帳'],['gl','元帳'],['tb','試算表'],['list','レシート'],['cmp','比較']],SEE=['jr','gl','tb'];
+const setMode=(m,t)=>{mode=m;tab=t;if(st.role==='admin')keep.set('mode',m);scrollTo(0,0);return draw()};let fresh=true;
+function nav(){const n=mode==='day'?TABS:ACC.filter(([k])=>st.role==='admin'||SEE.includes(k));document.body.className=mode==='acc'?'acc':'';$('#ttl').textContent=mode==='acc'?'会計ソフト':'うちの帳簿';$('#b-day').hidden=mode==='day';$('#nav').innerHTML=n.map(([k,l])=>`<button data-tab="${k}" aria-current="${k===tab}">${l}</button>`).join('')}
+async function draw(){if(st.v!==2){main.innerHTML='<div class="err">Google側のプログラムが古いままです。「コード.gs」を新しいものに貼り替え、「デプロイを管理」から新バージョンにしてください。</div>';return}if(fresh){fresh=false;if(st.role==='admin'&&keep.get('mode')==='acc'){mode='acc';tab='jr'}}
+ nav();drawWait();main.className=['imp','list','jr','gl'].includes(tab)?'wide':'';if(mode==='day')return VIEWS[tab]();
+ const t=tab;try{await VIEWS[t]()}catch(e){if(tab===t)main.innerHTML=`<div class="err">${esc(e.message)}</div>`}}
 const pick=(name,list,cur)=>`<div class="pick" data-pick="${name}">${list.map(x=>`<button type="button" aria-pressed="${x===cur}" data-v="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
 const month=()=>`<label for="ym">見る月</label><input type="month" id="ym" value="${ym}">`;
 const pname=(p,d)=>p==='食品'?`食品（${d>='2027-04-01'&&d<='2029-03-31'?1:8}%）`:p;
 const mark=x=>(x.wait?' <span class="tag ask">未送信</span>':'')+(x.hist&&x.hist.length?' <span class="tag">修正あり</span>':'');
-const TAG={'未処理':'<span class="tag">処理待ち</span>','要確認':'<span class="tag ask">質問あり</span>','確定':'<span class="tag ok">済み</span>','除外':'<span class="tag">対象外</span>'};
+const TAG={'未処理':'<span class="tag">処理待ち</span>','要確認':'<span class="tag ask">質問あり</span>','確定':'<span class="tag ok">済み</span>','除外':'<span class="tag">対象外</span>','明細済み':'<span class="tag ok">済み</span>'};
 const taxLine=c=>`消費税 ${yen(c.tax)}・引ける額 <b>${yen(c.credit)}</b><br><span class="sub">${esc(c.why)}</span>`;
 
 const VIEWS={
@@ -201,11 +300,11 @@ snap(){
  const asks=st.receipts.filter(r=>r.status==='要確認'&&!r.answer);
  main.innerHTML=(asks.length?`<h2>教えてください</h2>`+asks.map(r=>`<div class="card"><b>${md(r.date)} ${esc(r.vendor)} ${yen(r.total)}</b><p>${esc(r.question)}</p><button class="small" data-photo="${r.id}">写真を見る</button><label for="a-${r.id}">答え</label><input id="a-${r.id}"><p><button class="go" data-answer="${r.id}">答えを送る</button></p></div>`).join(''):'')+
  `<h2>レシートを送る</h2><button class="snap" id="b-cam">レシートを撮る</button><button id="b-pick" style="width:100%">写真・PDFから選ぶ</button>
- <div id="ready" class="card" style="margin-top:12px" ${files.length?'':'hidden'}><b>${files.length}枚を送ります</b><label>払い方</label>${pick('pay',st.lists.pays,pay)}
- <label for="shot">レシートの日付</label><input type="date" id="shot" value="${st.today}">
- ${files.length===1?'<label for="guess">金額（わかれば）</label><input id="guess" inputmode="numeric" placeholder="例 3300">':''}<label for="memo">メモ（なくてもよい）</label><input id="memo" placeholder="例 仕入れ、修理代">
+ <div id="ready" class="card" style="margin-top:12px" ${files.length?'':'hidden'}><b>${files.length}枚を送ります</b>${st.books?`<label>何の写真ですか</label>${pick('shotKind',['レシート','通帳・カード'],shotKind)}`:''}<div data-rec ${shotKind==='レシート'?'':'hidden'}><label>払い方</label>${pick('pay',st.lists.pays,pay)}</div>
+ <label for="shot">日付</label><input type="date" id="shot" value="${st.today}">
+ ${files.length===1?`<div data-rec ${shotKind==='レシート'?'':'hidden'}><label for="guess">金額（わかれば）</label><input id="guess" inputmode="numeric" placeholder="例 3300"></div>`:''}<label for="memo">メモ（なくてもよい）</label><input id="memo" placeholder="例 仕入れ、修理代">
  <p class="two"><button id="b-cancel">やめる</button><button class="go" id="b-send">送る</button></p></div>
- <h2>送ったレシート</h2><div class="card">${st.receipts.slice().sort((a,b)=>a.id<b.id?1:-1).slice(0,20).map(recRow).join('')||'まだありません。上のボタンから撮ってください。'}</div>`;
+ <h2>送ったもの</h2><div class="card">${st.receipts.slice().sort((a,b)=>a.id<b.id?1:-1).slice(0,20).map(recRow).join('')||'まだありません。上のボタンから撮ってください。'}</div>`;
 },
 sale(){
  main.innerHTML=`<h2>売上を入れる</h2><div class="card"><label for="s-date">日付</label><input type="date" id="s-date" value="${st.today}"><label>売ったもの</label><div class="pick" data-pick="product">${st.lists.products.map(p=>`<button type="button" aria-pressed="${p===saleForm.product}" data-v="${esc(p)}">${esc(pname(p,st.today))}</button>`).join('')}</div>
@@ -220,22 +319,24 @@ cash(){
  ${st.role==='admin'?`<details class="card"><summary>実際の現金と合っているか確かめる</summary><div class="two"><div><label for="c-date">日付</label><input type="date" id="c-date" value="${st.today}"></div><div><label for="c-amt">数えた金額</label><input id="c-amt" inputmode="numeric"></div></div><p><button class="go" id="b-count">くらべる</button></p>${last?`<div class="${last.diff?'warn':''}">${md(last.date)}：実際 ${yen(last.actual)}／帳簿 ${yen(last.book)}<br><b>${last.diff?'ずれ '+yen(last.diff):'ぴったりです'}</b></div>`:''}</details>`:''}`;
 },
 sum(){
- const s=st.summary,wait=st.receipts.filter(r=>r.status==='未処理'||r.status==='要確認').length;
+ const s=st.summary,wait=st.receipts.filter(r=>r.kind!=='明細'&&(r.status==='未処理'||r.status==='要確認')).length;
  const tbl=o=>Object.entries(o).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<div class="row"><span>${esc(k)}</span><span class="num">${yen(v)}</span></div>`).join('')||'まだありません。';
  main.innerHTML=`${month()}<h2>${+ym.slice(5)}月のまとめ</h2>${st.wait.length?'<div class="warn">まだ送っていない記録は、下の数字に入っていません。</div>':''}${wait?`<div class="warn">処理待ち・質問中のレシートが${wait}枚あり、下の数字に入っていません。</div>`:''}
- <div class="two"><div class="card"><span class="sub">売上</span><div class="big">${yen(s.sales)}</div></div><div class="card"><span class="sub">経費</span><div class="big">${yen(s.cost)}</div></div></div>
+ <div class="two"><div class="card"><span class="sub">売上</span><div class="big">${yen(s.sales+(s.other||0))}</div></div><div class="card"><span class="sub">経費</span><div class="big">${yen(s.cost)}</div></div></div>
  <div class="card"><h3>消費税</h3><div class="row"><span>売上で預かった分</span><span class="num">${yen(s.salesTax)}</span></div><div class="row"><span>買い物で払った分</span><span class="num">${yen(s.tax)}</span></div><div class="row"><span>そのうち引ける分（一般課税）</span><b class="num">${yen(s.credit)}</b></div></div>
- <div class="card"><h3>売上の内訳</h3>${tbl(s.byProduct)}</div><div class="card"><h3>経費の内訳</h3>${tbl(s.byAccount)}</div>
- <h2>レシート</h2><div class="card">${st.receipts.filter(r=>r.lines).map(recRow).join('')||'まだありません。'}</div>`;
+ <div class="card"><h3>売上の内訳</h3>${tbl(s.byProduct)}</div><div class="card"><h3>経費の内訳</h3>${tbl(s.byAccount)}</div>${s.assets?`<div class="card row"><span>設備などの購入<br><span class="sub">経費ではなく資産になります</span></span><span class="num">${yen(s.assets)}</span></div>`:''}
+ <h2>レシート</h2><div class="card">${st.receipts.filter(r=>r.lines).map(recRow).join('')||'まだありません。'}</div>
+ <p style="text-align:center;margin-top:32px"><button class="small" id="b-acc">会計ソフトを開く</button></p>`;
 },
 async imp(){
  main.innerHTML='<p>確認しています…</p>';const list=await call('adminImports');if(tab!=='imp')return;
- main.innerHTML=`<h2>Claudeの処理結果を確認</h2>`+(list.map((f,i)=>`<section data-file="${esc(f.name)}"><h3>${esc(f.name)}</h3>${f.error?`<div class="err">${esc(f.error)}</div>`:f.items.map(r=>`<div class="card"><div class="review"><div><label style="display:flex;gap:10px;margin:0"><input type="checkbox" data-id="${esc(r.id)}" ${r.errors.length?'disabled':r.warnings.length?'':'checked'}> <span>${esc(r.date)} ${esc(r.vendor)} <b>${yen(r.total||0)}</b></span></label>
+ main.innerHTML=`<h2>Claudeの処理結果を確認</h2>`+(list.map((f,i)=>f.type==='bank'?bankHtml(f):`<section data-file="${esc(f.name)}"><h3>${esc(f.name)}</h3>${f.error?`<div class="err">${esc(f.error)}</div>`:f.items.map(r=>`<div class="card"><div class="review"><div><label style="display:flex;gap:10px;margin:0"><input type="checkbox" data-id="${esc(r.id)}" ${r.errors.length?'disabled':r.warnings.length?'':'checked'}> <span>${esc(r.date)} ${esc(r.vendor)} <b>${yen(r.total||0)}</b></span></label>
  <p class="sub">${esc(r.pay)} ${esc(r.invoiceNo||'登録番号なし')} <br>送った人の入力：${esc(r.shotDate)} ${r.guess?yen(r.guess):'金額なし'}${r.memo?'／'+esc(r.memo):''}</p>${r.errors.map(e=>`<div class="err">${esc(e)}</div>`).join('')}${r.warnings.map(e=>`<div class="warn">${esc(e)}</div>`).join('')}${r.question?`<div class="warn"><b>実家への質問：</b>${esc(r.question)}</div>`:''}${r.note?`<p class="sub">${esc(r.note)}</p>`:''}</div>
- <div>${r.lines.map(l=>`<div class="row"><span>${esc(l.account)}　${esc(l.desc)}</span><span class="num">${l.rate}%　${yen(l.gross)}</span></div>`).join('')}${r.calc?`<p>${taxLine(r.calc)}</p>`:''}<button class="small" data-photo="${esc(String(r.id).split('_')[0])}">写真を見る</button></div></div></div>`).join('')+`<p><button class="go" data-apply="${i}">チェックしたものを反映する</button></p>`}</section>`).join('')||`<div class="card">取り込む結果はありません。<br>処理待ちの写真は <b>${st.receipts.filter(r=>r.status==='未処理').length}枚</b> です。Claudeに「実家の領収書を処理して」と頼んでください。</div>`);
+ <div>${r.lines.map(l=>`<div class="row"><span>${esc(l.account)}　${esc(l.desc)}</span><span class="num">${l.rate}%　${yen(l.gross)}</span></div>`).join('')}${r.calc?`<p>${taxLine(r.calc)}</p>`:''}<button class="small" data-photo="${esc(String(r.id).split('_')[0])}">写真を見る</button></div></div></div>`).join('')+`<p><button class="go" data-apply="${i}">チェックしたものを反映する</button></p>`}</section>`).join('')||`<div class="card">取り込む結果はありません。<br>処理待ちの写真は <b>${st.receipts.filter(r=>r.status==='未処理').length}枚</b> です。Claudeに「実家の領収書を処理して」「実家の通帳を処理して」と頼んでください。</div>`);
+ if(!st.books)return;main.insertAdjacentHTML('beforeend','<div id="imp2"><p>帳簿を読んでいます…</p></div>');await books();if($('#imp2'))$('#imp2').innerHTML=impRest();
 },
 list(){
- main.innerHTML=`<h2>レシート一覧</h2>${month()}<div class="card scroll" style="margin-top:12px"><table><tr><th>状態</th><th>日付</th><th>店</th><th>払い方</th><th class="num">金額</th><th class="num">消費税</th><th class="num">引ける額</th><th>登録番号</th><th></th></tr>${st.receipts.map(r=>`<tr><td>${TAG[r.status]}</td><td>${esc(r.date||r.shotDate)}</td><td>${esc(r.vendor||r.memo)}${r.answer?`<br><span class="sub">返事：${esc(r.answer)}</span>`:''}</td><td>${esc(r.pay)}</td><td class="num">${r.lines?yen(r.total):r.guess?'約'+yen(r.guess):''}</td><td class="num">${r.calc?yen(r.calc.tax):''}</td><td class="num">${r.calc?yen(r.calc.credit):''}</td><td>${esc(r.invoiceNo)}</td><td><button class="small" data-edit="${r.id}">開く</button></td></tr>`).join('')||'<tr><td colspan="9">この月のレシートはまだありません。</td></tr>'}</table></div>`;
+ main.innerHTML=`<h2>レシート一覧</h2>${month()}<div class="card scroll" style="margin-top:12px"><table><tr><th>状態</th><th>日付</th><th>店</th><th>払い方</th><th class="num">金額</th><th class="num">消費税</th><th class="num">引ける額</th><th>登録番号</th><th></th></tr>${st.receipts.map(r=>`<tr><td>${TAG[r.status]}</td><td>${esc(r.date||r.shotDate)}</td><td>${esc(r.kind==='明細'?'通帳・カード明細 '+r.memo:r.vendor||r.memo)}${r.answer?`<br><span class="sub">返事：${esc(r.answer)}</span>`:''}</td><td>${esc(r.pay)}</td><td class="num">${r.lines?yen(r.total):r.guess?'約'+yen(r.guess):''}</td><td class="num">${r.calc?yen(r.calc.tax):''}</td><td class="num">${r.calc?yen(r.calc.credit):''}</td><td>${esc(r.invoiceNo)}</td><td><button class="small" data-edit="${r.id}">開く</button></td></tr>`).join('')||'<tr><td colspan="9">この月のレシートはまだありません。</td></tr>'}</table></div>`;
 },
 async cmp(){
  main.innerHTML='<p>計算しています…</p>';const y=cmp.year||+st.today.slice(0,4),r=await call('adminCompare',{year:y,extra:cmp.extra||0});if(tab!=='cmp')return;
@@ -246,7 +347,75 @@ async cmp(){
  ${r.forecast?show('1年の見込み',r.forecast,`${r.asOf}月までの記録（${r.forecast.months}か月分）の平均で、残りの月を埋めた概算です。季節の増減は入りません。`):'<div class="card">1か月分の記録がたまると、1年の見込みが出ます。</div>'}
  ${show('今までの記録だけで計算',r.actual,'確定したレシートと売上だけを使っています。')}
  <div class="card"><h3>計算の前提</h3><p class="sub">売上税額・仕入税額とも割戻し計算、課税売上割合95%以上、10%の売上は第3種（70%）としています。2年前の課税売上が5,000万円を超える年は、簡易課税を選べません。中間納付は差し引いていません。申告前に税務署か税理士へ確認してください。</p></div>`;
+},
+async jr(){
+ await books();if(tab!=='jr')return;
+ const w=bk.j.filter(j=>j.w),m=bm?bk.year+'-'+String(bm).padStart(2,'0'):'',hit=j=>(only?j.w:!m||j.date.slice(0,7)===m)&&(!q||(j.memo+' '+j.p.map(e=>e.a+(e.s||'')+Math.abs(e.v)+(e.m||'')).join(' ')).includes(q)),l=bk.j.filter(hit),adm=st.role==='admin';
+ main.innerHTML=`<h2>仕訳帳</h2>${ctl(1)}${adm&&bk.dup.length?`<div class="card"><h3>同じ取引を2回入れていませんか（${bk.dup.length}件）</h3>${bk.dup.map((d,i)=>`<div class="row" style="flex-wrap:wrap"><span>${md(d.date)} ${esc(d.label)} <b>${yen(d.amount)}</b>${d.pairs.map(p=>`<br><span class="sub">↔ ${esc(p.label)}</span>`).join('')}</span><span>${d.t==='banks'?d.pairs.slice(0,3).map((p,n)=>`<button class="small" data-same="${i}" data-n="${n}">同じ${d.pairs.length>1?n+1:''}</button> `).join(''):`<button class="small danger" data-same="${i}">同じ（入出金を消す）</button> `}<button class="small" data-differ="${i}">別の取引</button></span></div>`).join('')}</div>`:''}
+ ${w.length?`<div class="warn">科目が決まっていない、または結び付きがずれた取引が<b>${w.length}件</b>あります。<button class="small" id="b-only">${only?'全部を見る':'その分だけ見る'}</button></div>`:''}${bk.waiting?`<div class="warn">処理が終わっていないレシートが${bk.waiting}枚あります。現金以外の分は、まだ帳簿に入っていません。</div>`:''}
+ <div class="bookwrap"><table class="book jr"><thead><tr><th>日付</th><th>摘要</th><th class="pcol">借方</th><th class="pcol">貸方</th><th>金額</th></tr></thead><tbody>${l.map(j=>{const d=j.p.filter(e=>e.v>0),c=j.p.filter(e=>e.v<0);return `<tr tabindex="0" data-j="${esc(j.t+':'+j.id)}" class="${j.w?'hot':''}"><td>${md(j.date)}</td><td class="what">${esc(j.memo)}${j.w?` <span class="tag ask">${j.w}</span>`:''}<span class="sub side">${names(d)} ／ ${names(c)}</span></td><td class="pcol">${names(d)}</td><td class="pcol">${names(c)}</td><td class="num">${plain(d.reduce((t,e)=>t+e.v,0))}</td></tr>`}).join('')||'<tr><td></td><td class="what">この条件の仕訳はありません</td><td class="pcol"></td><td class="pcol"></td><td></td></tr>'}</tbody></table></div>
+ <p class="sub">${l.length}件。行を押すと${adm?'内容を直せます':'詳しく見られます'}。仕訳は、売上・入出金・レシート・通帳から自動で作っています。</p>${adm?'<p><button id="b-jnew">仕訳を手で足す</button></p>':''}`;
+},
+async gl(){
+ await books();if(tab!=='gl')return;
+ const g=groupsOf(bk),keys=[],see=(a,s)=>{for(const k of s?[a,a+'|'+s]:[a])if(!keys.includes(k))keys.push(k)};bk.open.forEach(e=>see(e.a,e.s));bk.j.forEach(j=>j.p.forEach(e=>see(e.a,e.s)));
+ const ord=bk.chart.map(c=>c.a);keys.sort((x,y)=>ord.indexOf(x.split('|')[0])-ord.indexOf(y.split('|')[0])||(x<y?-1:1));if(!keys.includes(glKey))glKey=keys[0]||'';
+ if(!glKey){main.innerHTML=`<h2>元帳</h2>${ctl()}<div class="card">この年の記録はまだありません。</div>`;return}
+ const [a,s]=glKey.split('|'),x=ledgerOf(bk,a,s===undefined?null:s,bm),b=v=>`<td class="num ${v<0?'neg':''}">${plain(v)}</td>`;
+ main.innerHTML=`<h2>元帳</h2>${ctl()}<label for="gl-a">科目</label><select id="gl-a">${bk.chart.map(c=>c.g).filter((v,i,l)=>l.indexOf(v)===i).map(n=>{const o=keys.filter(k=>g[k.split('|')[0]]===n);return o.length?`<optgroup label="${n}">${o.map(k=>`<option value="${esc(k)}" ${k===glKey?'selected':''}>${esc(k.replace('|','　'))}</option>`).join('')}</optgroup>`:''}).join('')}</select>
+ <div class="bookwrap"><table class="book"><caption>${bk.year}年${bm?bm+'月':''}　${esc(glKey.replace('|','　'))}</caption><thead><tr><th>日付</th><th>摘要</th><th>借方</th><th>貸方</th><th>残高</th></tr></thead><tbody><tr class="carry"><td></td><td class="what">前から繰越</td><td></td><td></td>${b(x.open)}</tr>${x.rows.map(r=>`<tr tabindex="0" data-j="${esc(r.j.t+':'+r.j.id)}"><td>${md(r.date)}</td><td class="what">${esc(r.memo)} <span class="sub">${esc([r.m,r.other].filter(Boolean).join('・'))}</span></td><td class="num">${r.dr?plain(r.dr):''}</td><td class="num">${r.cr?plain(r.cr):''}</td>${b(r.balance)}</tr>`).join('')}<tr class="total"><td></td><td class="what">合計・残高</td><td>${plain(x.dr)}</td><td>${plain(x.cr)}</td>${b(x.close)}</tr></tbody></table></div>`;
+},
+async tb(){
+ await books();if(tab!=='tb')return;
+ const m=bm||12,t=trialOf(bk,m),n=plain,row=(r,f)=>`<tr tabindex="0" data-gl="${esc(r.a)}"><td class="what">${esc(r.a)}</td>${f.map(k=>`<td class="num ${r[k]<0?'neg':''}">${n(r[k])}</td>`).join('')}</tr>`,tot=(l,x,f)=>`<tr class="total"><td class="what">${l}</td>${f.map(k=>`<td class="num ${x[k]<0?'neg':''}">${x[k]===undefined?'':n(x[k])}</td>`).join('')}</tr>`,P=['month','total'],B=['open','close'];
+ const T=(cap,h,body)=>`<div class="bookwrap"><table class="book"><caption>${cap}</caption><thead><tr><th>科目</th>${h.map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+ main.innerHTML=`<h2>試算表</h2>${ctl()}${t.ok?'':'<div class="err">借方と貸方の合計が合っていません。この画面をClaudeに見せてください。</div>'}
+ ${T(`もうけ（${bk.year}年1月〜${m}月）`,[m+'月だけ','1月から'],t.income.rows.map(r=>row(r,P)).join('')+tot('収入の計',t.income,P)+t.cost.rows.map(r=>row(r,P)).join('')+tot('経費の計',t.cost,P)+tot('差引のもうけ',t.profit,P))}
+ ${T(`財産と借り（${m}月末）`,['年のはじめ',m+'月末'],t.asset.rows.map(r=>row(r,B)).join('')+tot('資産の計',t.asset,B)+t.debt.rows.map(r=>row(r,B)).join('')+tot('今年のもうけ',{open:0,close:t.profit.total},B)+tot('負債・資本の計',{open:t.debt.open,close:t.debt.close+t.profit.total},B))}
+ <p class="sub">科目を押すと元帳が開きます。金額は税込です。減価償却、棚卸し、年末の未払いなどの決算の整理は、まだ入っていません。${t.asset.rows.some(r=>r.a==='資金移動'&&r.close)?'<br>「資金移動」に残高があるときは、現金と通帳のどちらか片方しか入っていません。':''}${st.opening.date.slice(5)>'01-01'&&st.opening.date.slice(0,4)===String(bk.year)?`<br>現金の「はじめの金額」が${md(st.opening.date)}からなので、それより前の現金の動きは「元入金」で受けています。1月1日の金額にすると、現金で出ます。`:''}</p>`;
 }};
+// ---- 会計ソフトモードの部品 ----
+const plain=v=>(v<0?'−':'')+Math.abs(v).toLocaleString('ja-JP');
+const names=l=>l.map(e=>e.a+(e.s&&['普通預金','未払金'].includes(e.a)?'（'+e.s+'）':'')).filter((v,i,a)=>a.indexOf(v)===i).map(esc).join('・');
+async function books(){if(!st.books)throw new Error('Google側のプログラムを新しくすると使えます。「コード.gs」を貼り替え、「デプロイを管理」から新バージョンにしてください。');
+ if(!by){by=+st.today.slice(0,4);bm=+st.today.slice(5,7)}
+ if(!bk||stale||bk.year!==by){if(tab!=='imp')main.innerHTML='<p>帳簿を読んでいます…</p>';const r=await call('books',{year:by});if(r.year===by){bk=r;stale=false}}}
+const ctl=find=>`<div class="ctl"><select id="by" aria-label="年">${[...new Set([...bk.years.map(Number),+st.today.slice(0,4)])].sort().map(y=>`<option ${y===by?'selected':''} value="${y}">${y}年</option>`).join('')}</select><select id="bm" aria-label="月"><option value="0">1年分</option>${[...Array(12)].map((_,i)=>`<option value="${i+1}" ${i+1===bm?'selected':''}>${i+1}月</option>`).join('')}</select>${find?`<input id="q" class="grow" type="search" placeholder="店名・科目・金額でさがす" aria-label="さがす" value="${esc(q)}">`:''}</div>`;
+const accOpts=cur=>{const cards=bk.books.filter(b=>b.type==='カード'&&b.owner==='事業').map(b=>'未払金|'+b.id),by={};let hit=false;for(const c of bk.chart){if(['現金','普通預金'].includes(c.a)&&c.a!==cur)continue;for(const v of [c.a,...(c.a==='未払金'?cards:[])])(by[c.g]=by[c.g]||[]).push(v)}
+ const h=['経費','収入','資産','負債'].map(g=>`<optgroup label="${g}">${(by[g]||[]).map(v=>`<option value="${esc(v)}" ${v===cur?(hit=true,'selected'):''}>${esc(v.replace('|','：'))}</option>`).join('')}</optgroup>`).join('');return (hit?'':`<option value="${esc(cur)}" selected>${cur?esc(cur.replace('|','：')):'科目を選ぶ'}</option>`)+h};
+const rateFor=(a,d)=>{const r=bk.chart.find(c=>c.a===a.split('|')[0])?.r;return r==='food'?(d>='2027-04-01'&&d<='2029-03-31'?1:8):r||0};
+function bankHtml(f){const bad=f.errors.length||f.items.some(r=>r.errors.length);return `<section data-file="${esc(f.name)}" data-bank><h3>${esc(f.book)}（${esc(f.kind)}${f.owner==='個人'?'・個人のもの':''}）${f.items.length}行</h3>${f.errors.map(e=>`<div class="err">${esc(e)}</div>`).join('')}${f.warnings.map(e=>`<div class="warn">${esc(e)}</div>`).join('')}${f.chain&&!bad?`<p class="sub">はじめ ${yen(f.opening)} → 終わり ${yen(f.closing)}。残高は全部の行でつながっています。</p>`:''}
+ <div class="bookwrap"><table class="book imp"><thead><tr><th>日付</th><th>摘要</th><th>入金</th><th>出金</th>${f.chain?'<th>残高</th>':''}<th>科目・同じ取引</th></tr></thead><tbody>${f.items.map((r,i)=>`<tr class="${r.errors.length||r.warnings.length?'hot':''}"><td>${esc((r.date||'').replace(/-/g,'/'))}</td><td class="what">${esc(r.memo)}${r.note?`<br><span class="sub">${esc(r.note)}</span>`:''}${r.question?`<br><span class="sub">確認：${esc(r.question)}</span>`:''}${r.errors.map(e=>`<div class="err">${esc(e)}</div>`).join('')}${r.warnings.map(e=>`<div class="warn">${esc(e)}</div>`).join('')}</td><td class="num">${r.in?plain(r.in):''}</td><td class="num">${r.out?plain(r.out):''}</td>${f.chain?`<td class="num">${r.balance===undefined?'':plain(r.balance)}</td>`:''}<td>${(l=>r.pairs.length||!f.chain?`<select data-i="${i}" aria-label="${i+1}行目"><option value="">${l}</option>${r.pairs.map(p=>`<option value="${esc(p.key)}" ${p.key===r.link?'selected':''}>同じ取引：${esc(p.label)}</option>`).join('')}${f.chain?'':`<option value="skip" ${r.link==='skip'?'selected':''}>取り込まない</option>`}</select>`:l)(r.lines.length?r.lines.map(x=>esc(x.account+(x.sub?'：'+x.sub:''))+(x.rate?' '+x.rate+'%':'')).join('・'):'未確定（あとで決める）')}</td></tr>`).join('')}</tbody></table></div>
+ <p><button class="go" data-bankapply ${bad?'disabled':''}>この明細を取り込む</button> <span class="sub">${bad?'赤い所が直るまで取り込めません。Claudeに伝えて作り直してください。':'科目は、取り込んだ後に仕訳帳で直せます。'}</span></p></section>`}
+const impRest=()=>`<h2>取り込んだ通帳・カード</h2><div class="card">${bk.books.filter(b=>b.n).map(b=>`<div class="row"><span><b>${esc(b.id)}</b>${b.owner==='個人'?' <span class="tag">個人</span>':''}<br><span class="sub">${b.from.replace(/-/g,'/')} 〜 ${b.to.replace(/-/g,'/')}　${b.n}行</span></span><span class="num">${b.last===null?'':yen(b.last)+'<br>'}<button class="small danger" data-undo="${esc(b.id)}">最後の取込を消す</button></span></div>`).join('')||'まだありません。'}</div>
+ <h2>マネーフォワードの仕訳帳CSV</h2><div class="card"><p class="sub">仕訳帳のCSVを読み書きします。読み込むときは、同じ仕訳を飛ばします。</p><p class="two"><button id="b-csv">CSVを読み込む</button><button id="b-out">${by}年分を書き出す</button></p></div>`;
+const lined=(l)=>l.map(e=>`<div class="row"><span>${e.v>0?'借方':'貸方'}　${esc(e.a)}${e.s?'　'+esc(e.s):''}${e.m?`<br><span class="sub">${esc(e.m)}</span>`:''}</span><span class="num">${e.r?e.r+'%　':''}${yen(Math.abs(e.v))}</span></div>`).join('');
+// 仕訳の行を押したとき。元の記録に応じた画面を出す
+function openJ(key){const j=bk.j.find(x=>x.t+':'+x.id===key);if(!j)return;const adm=st.role==='admin',d=$('#dlg');
+ if(adm&&j.x&&j.x.link!=='banks')return assign(j);if(adm&&j.man)return jform(j);
+ d.innerHTML=`${closeBtn}<h3>${j.date.replace(/-/g,'/')}　${esc(j.memo)}</h3><div class="card">${lined(j.p)}</div>${j.x?'<p class="sub">通帳の行と「同じ取引」として結び付いています。直すときは、通帳の行のほうを開いてください。</p>':''}<p class="two">${j.t==='receipts'?`<button data-jphoto="${esc(j.id)}">写真を見る</button>`:''}${adm&&(j.t==='receipts'||j.t==='sales'||j.t==='moves')?`<button class="go" data-jedit="${esc(key)}">直す</button>`:''}${adm&&j.t==='journals'?`<button class="danger" data-jdel="${esc(j.id)}">この仕訳を取り消す</button>`:''}</p>`;d.showModal()}
+function assign(j){const x=j.x,d=$('#dlg'),amt=x.amount;let l=x.lines&&x.lines.length?x.lines:null,hint='';
+ if(!l&&!x.link){const p=bk.j.filter(o=>o!==j&&o.t===j.t&&o.memo===j.memo&&o.x.lines&&o.x.lines.length===1).pop();if(p){l=[Object.assign({},p.x.lines[0],{gross:amt})];hint='前に同じ摘要で使った科目を入れてあります。'}}
+ d.innerHTML=`${closeBtn}<div id="as-form" data-t="${j.t}" data-id="${esc(j.id)}" data-date="${j.date}" data-amt="${amt}"><h3>${j.date.replace(/-/g,'/')}　${esc(j.memo)}</h3><p>${j.t==='banks'?esc(x.book):'現金'}　${x.out?'出金':'入金'} <b>${yen(amt)}</b>${j.w==='ずれ'?'<br><span class="tag ask">結び付けた相手の金額か払い方が変わっています</span>':''}${x.question?`<br><span class="sub">確認：${esc(x.question)}</span>`:''}</p>
+ ${x.pairs&&x.pairs.length?`<label for="as-link">すでにある記録と同じ取引ですか</label><select id="as-link"><option value="">いいえ（下で科目を選ぶ）</option>${x.pairs.map(p=>`<option value="${esc(p.key)}" ${p.key===x.link?'selected':''}>${esc(p.label)}</option>`).join('')}</select>`:''}
+ <div id="as-own" ${x.link&&x.pairs&&x.pairs.some(p=>p.key===x.link)?'hidden':''}><label>科目・内容・税率・税込金額・事業割合%</label>${hint?`<p class="sub">${hint}</p>`:''}<div class="lines">${(l||[{account:'',rate:0,gross:amt}]).map(v=>lineHtml(v,accOpts(v.account+(v.sub?'|'+v.sub:'')))).join('')}</div><button class="small" id="b-line">内訳を分ける</button> <span class="sub">差し引かれた手数料などは、金額の前に − を付けます。</span>
+ <label for="as-inv">登録番号（わかれば）</label><input id="as-inv" value="${esc(x.invoiceNo)}" placeholder="T＋13桁"><label style="display:flex;gap:10px"><input type="checkbox" id="as-free" ${x.invoice==='不要'?'checked':''}> 帳簿の記録だけで控除できる取引</label></div>
+ <label for="as-note">メモ</label><input id="as-note" value="${esc(x.note)}"><p class="two">${j.t==='moves'?`<button data-jedit="${esc('moves:'+j.id)}">日付や金額を直す</button>`:'<button data-close>やめる</button>'}<button class="go" id="as-save">保存する</button></p></div>`;d.showModal()}
+function jform(j){const m=j?j.man:{d:'',c:'',v:'',rate:0,invoiceNo:''},all=cur=>['資産','負債','収入','経費'].map(g=>`<optgroup label="${g}">${bk.chart.filter(c=>c.g===g).map(c=>`<option ${c.a===cur?'selected':''}>${esc(c.a)}</option>`).join('')}</optgroup>`).join('');
+ $('#dlg').innerHTML=`${closeBtn}<div id="j-form" data-id="${esc(j?j.id:newId('J'))}"><h3>${j?'手で足した仕訳を直す':'仕訳を手で足す'}</h3><p class="sub">通帳やレシートにない取引だけを入れます。通帳にある取引をここにも入れると、二重になります。</p><div class="two"><div><label for="j-date">日付</label><input type="date" id="j-date" value="${j?j.date:st.today}"></div><div><label for="j-amt">金額（税込）</label><input id="j-amt" inputmode="numeric" value="${m.v}"></div></div>
+ <div class="two"><div><label for="j-d">借方</label><select id="j-d"><option value="">選ぶ</option>${all(m.d)}</select></div><div><label for="j-c">貸方</label><select id="j-c"><option value="">選ぶ</option>${all(m.c)}</select></div></div>
+ <div class="two"><div><label for="j-rate">消費税</label><select id="j-rate">${[0,10,8,1].map(r=>`<option value="${r}" ${r===m.rate?'selected':''}>${r?r+'%':'なし'}</option>`).join('')}</select></div><div><label for="j-inv">登録番号</label><input id="j-inv" value="${esc(m.invoiceNo)}" placeholder="T＋13桁"></div></div><label for="j-memo">摘要</label><input id="j-memo" value="${esc(j?j.memo:'')}">
+ <p class="two">${j?`<button class="danger" data-jdel="${esc(j.id)}">取り消す</button>`:'<button data-close>やめる</button>'}<button class="go" id="j-save">保存する</button></p></div>`;$('#dlg').showModal()}
+async function csvShow(){const r=await call('adminCsv',{name:csv.name,text:csv.text,groups:csv.groups}),d=$('#dlg');csv.unknown=r.unknown;
+ d.innerHTML=`${closeBtn}<h3>${esc(r.name)}</h3><p>取り込む仕訳 <b>${r.n}件</b>${r.n?`（${r.from.replace(/-/g,'/')} 〜 ${r.to.replace(/-/g,'/')}、合計 ${yen(r.total)}）`:''}</p>${r.errors.map(e=>`<div class="err">${esc(e)}</div>`).join('')}${r.warnings.map(e=>`<div class="warn">${esc(e)}</div>`).join('')}
+ ${r.n?'<div class="warn">このアプリに入れた売上・レシート・通帳と同じ取引がCSVにもあると、二重になります。</div>':''}${r.unknown.length?`<h3>新しい科目の種類</h3>${r.unknown.map(u=>`<label>${esc(u.a)}<select data-g="${esc(u.a)}">${['資産','負債','収入','経費'].map(g=>`<option ${g===u.g?'selected':''}>${g}</option>`).join('')}</select></label>`).join('')}`:''}
+ <p class="two"><button data-close>やめる</button><button class="go" id="b-csvgo" ${r.n&&!r.errors.length?'':'disabled'}>取り込む</button></p>`;if(!d.open)d.showModal()}
+// 会計ソフトモードで直した後は、帳簿だけを読み直す
+const reBook=async(msg)=>{if($('#dlg').open)$('#dlg').close();stale=true;const y=scrollY;await draw();scrollTo(0,y);toast(msg)};
+const save=(b,name)=>{const u=URL.createObjectURL(b),a=document.createElement('a');a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),60000)};
+// 直す画面は月ごとの内容を使うので、その月を読み込んでから開く
+async function inMonth(t,id,date){if(!st[t].some(x=>x.id===id)){ym=date.slice(0,7);if(!await load(true)||!st[t].some(x=>x.id===id))throw new Error('記録を読み込めませんでした。電波を確認してください。')}}
+
 // 日付・摘要・入金・出金・残高の表。行を押すと直せる
 function cashTable(){const c=st.cash,n=v=>v===null?'—':(v<0?'−':'')+Math.abs(v).toLocaleString('ja-JP'),bal=v=>`<td class="${v<0?'neg':''}">${n(v)}</td>`;
  const first=st.opening.date.slice(0,7)>=ym,end=c.rows.length?c.rows[c.rows.length-1].balance:c.carry,sumOf=k=>c.rows.reduce((a,r)=>a+(r.amount*k>0?r.amount*k:0),0);
@@ -255,17 +424,17 @@ function cashTable(){const c=st.cash,n=v=>v===null?'—':(v<0?'−':'')+Math.abs
  return `<div class="bookwrap"><table class="book"><caption>${ym.slice(0,4)}年${+ym.slice(5)}月　現金出納帳</caption><thead><tr><th>日付</th><th>摘要</th><th>入金</th><th>出金</th><th>残高</th></tr></thead><tbody>
  <tr class="carry"><td>${first&&st.opening.date.slice(0,7)===ym?md(st.opening.date):''}</td><td class="what">${first?'はじめの金額':'前月繰越'}</td><td></td><td></td>${bal(c.carry)}</tr>${c.rows.map(row).join('')||'<tr><td></td><td class="what">この月の記録はまだありません</td><td></td><td></td><td></td></tr>'}
  <tr class="total"><td></td><td class="what">月計</td><td>${n(sumOf(1))}</td><td>${n(sumOf(-1))}</td><td></td></tr><tr class="total"><td></td><td class="what">次月繰越</td><td></td><td></td>${bal(end)}</tr></tbody></table></div><p class="sub">行を押すと、内容を直せます。${c.rows.some(r=>r.balance<0)?'<span style="color:var(--bad)">残高が赤い所は、現金がマイナスです。入金の入れ忘れなどがないか確かめてください。</span>':''}</p>`}
-function recRow(r){return `<div class="row"><span>${TAG[r.status]} ${md(r.date||r.shotDate)} ${esc(r.vendor||r.memo||'レシート')}${mark(r)}${r.calc?`<br><span class="sub">${taxLine(r.calc)}</span>`:''}</span><span class="num">${r.lines?yen(r.total):r.guess?yen(r.guess):'金額なし'}<br>${r.status==='未処理'?`<button class="small" data-fix="receipts" data-id="${r.id}">直す</button> `:st.role==='admin'&&r.lines?`<button class="small" data-edit="${r.id}">直す</button> `:''}<button class="small" data-photo="${r.id}">写真</button></span></div>`}
+function recRow(r){return `<div class="row"><span>${TAG[r.status]} ${md(r.date||r.shotDate)} ${esc(r.kind==='明細'?'通帳・カード明細'+(r.memo?' '+r.memo:''):r.vendor||r.memo||'レシート')}${mark(r)}${r.calc?`<br><span class="sub">${taxLine(r.calc)}</span>`:''}</span><span class="num">${r.lines?yen(r.total):r.guess?yen(r.guess):r.kind==='明細'?'':'金額なし'}<br>${r.status==='未処理'?`<button class="small" data-fix="receipts" data-id="${r.id}">直す</button> `:st.role==='admin'&&r.lines?`<button class="small" data-edit="${r.id}">直す</button> `:''}<button class="small" data-photo="${r.id}">写真</button></span></div>`}
 
 async function photo(id,into){const p=await tx('readonly',(s,q)=>q.get(id)).catch(()=>null)||await call('photo',{id});const bin=Uint8Array.from(atob(p.data),c=>c.charCodeAt(0)),u=URL.createObjectURL(new Blob([bin],{type:p.mime}));into.innerHTML=p.mime==='application/pdf'?`<a href="${u}" target="_blank" download="${esc(id)}.pdf">PDFを開く</a>`:`<img class="photo" alt="レシートの写真" src="${u}">`}
 const closeBtn='<p style="text-align:right;margin:0 0 8px"><button class="small" data-close>閉じる</button></p>';
-const lineHtml=l=>`<div><select aria-label="科目" data-f="account">${st.lists.accounts.map(a=>`<option ${a===l.account?'selected':''}>${a}</option>`).join('')}</select><input aria-label="内容" data-f="desc" placeholder="内容" value="${esc(l.desc)}"><select aria-label="税率" data-f="rate">${[10,8,1,0].map(x=>`<option value="${x}" ${x===l.rate?'selected':''}>${x?x+'%':'なし'}</option>`).join('')}</select><input aria-label="税込金額" data-f="gross" inputmode="numeric" placeholder="税込" value="${l.gross??''}"><input aria-label="事業割合（%）" data-f="biz" inputmode="numeric" title="事業で使う割合%" value="${l.biz??100}"><button class="small danger" data-rmline>×</button></div>`;
+const lineHtml=(l,opts)=>`<div><select aria-label="科目" data-f="account">${typeof opts==='string'?opts:st.lists.accounts.map(a=>`<option ${a===l.account?'selected':''}>${a}</option>`).join('')}</select><input aria-label="内容" data-f="desc" placeholder="内容" value="${esc(l.desc)}"><select aria-label="税率" data-f="rate">${[10,8,1,0].map(x=>`<option value="${x}" ${x===l.rate?'selected':''}>${x?x+'%':'なし'}</option>`).join('')}</select><input aria-label="税込金額" data-f="gross" inputmode="numeric" placeholder="税込" value="${l.gross??''}"><input aria-label="事業割合（%）" data-f="biz" inputmode="numeric" title="事業で使う割合%" value="${l.biz??100}"><button class="small danger" data-rmline>×</button></div>`;
 function edit(id){const r=st.receipts.find(x=>x.id===id),d=$('#dlg');
  d.innerHTML=`${closeBtn}<div class="review"><div id="e-photo">写真を読み込んでいます…</div><div id="e-form" data-id="${r.id}">${r.question?`<div class="warn">質問：${esc(r.question)}<br>返事：${esc(r.answer||'まだ')}</div>`:''}${r.memo?`<p>メモ：${esc(r.memo)}</p>`:''}
  <div class="two"><div><label for="e-date">日付</label><input type="date" id="e-date" value="${esc(r.date||r.shotDate)}"></div><div><label for="e-total">合計（税込）</label><input id="e-total" inputmode="numeric" value="${r.lines?r.total:r.guess||''}"></div></div><label for="e-vendor">店名</label><input id="e-vendor" value="${esc(r.vendor)}">
  <div class="two"><div><label for="e-inv">登録番号</label><input id="e-inv" value="${esc(r.invoiceNo)}" placeholder="T＋13桁"></div><div><label for="e-pay">払い方</label><select id="e-pay">${st.lists.pays.map(p=>`<option ${p===r.pay?'selected':''}>${p}</option>`).join('')}</select></div></div>
  <label style="display:flex;gap:10px"><input type="checkbox" id="e-free" ${r.invoice==='不要'?'checked':''}> 帳簿の記録だけで控除できる取引（自販機・3万円未満の電車やバスなど）</label>
- <label>内訳（科目・内容・税率・税込金額・事業割合%）</label><div class="lines">${(r.lines||[{account:st.lists.accounts[0],rate:10}]).map(lineHtml).join('')}</div><button class="small" id="b-line">内訳を増やす</button><label for="e-note">メモ</label><input id="e-note" value="${esc(r.note)}">
+ <label>内訳（科目・内容・税率・税込金額・事業割合%）</label><div class="lines">${(r.lines||[{account:st.lists.accounts[0],rate:10}]).map(l=>lineHtml(l)).join('')}</div><button class="small" id="b-line">内訳を増やす</button><label for="e-note">メモ</label><input id="e-note" value="${esc(r.note)}">
  <p class="two"><button class="danger" id="b-excl">対象外にする</button><button class="go" id="b-save">確定する</button></p></div></div>`;
  d.showModal();photo(id,$('#e-photo')).catch(e=>{$('#e-photo').textContent=e.message})}
 const rec=(t,id)=>{const x=st[t].find(r=>r.id===id);if(!x)throw new Error('記録が見つかりません。「更新」を押してください。');const o=Object.assign({},x);delete o.wait;return o};
@@ -275,10 +444,10 @@ async function saveMove(x,prev,msg){must(x.date,'日付を入れてください'
 // 入力したものを後から直す小さな画面
 function fix(t,id){const o=st.opening,x=t==='opening'?{date:o.date||st.today.slice(0,4)+'-01-01',amount:o.amount}:st[t].find(r=>r.id===id);if(!x)return toast('この記録は表示中の月にありません',true);
  const opt=(l,c)=>(l.includes(c)?l:[c,...l]).map(v=>`<option value="${esc(v)}" ${v===c?'selected':''}>${esc(pname(v,x.date||''))}</option>`).join('');
- $('#dlg').innerHTML=`${closeBtn}<div id="f-form" data-t="${t}" data-id="${esc(id||'')}"><h3>${{opening:'はじめの金額（前からの繰り越し）',sales:'売上を直す',moves:'入金・出金を直す',receipts:'レシートの内容を直す'}[t]}</h3>${t==='opening'?'<p class="sub">この日の朝にあった現金です。1年の始まりなら1月1日にします。</p>':''}
- <label for="f-date">日付</label><input type="date" id="f-date" value="${esc(x.date||x.shotDate)}"><label for="f-amt">金額</label><input id="f-amt" inputmode="numeric" value="${x.amount??x.gross??(x.guess||'')}">
+ $('#dlg').innerHTML=`${closeBtn}<div id="f-form" data-t="${t}" data-id="${esc(id||'')}"><h3>${{opening:'はじめの金額（前からの繰り越し）',sales:'売上を直す',moves:'入金・出金を直す',receipts:x.kind==='明細'?'通帳・カードの写真':'レシートの内容を直す'}[t]}</h3>${t==='opening'?'<p class="sub">この日の朝にあった現金です。1年の始まりなら1月1日にします。</p>':''}
+ <label for="f-date">日付</label><input type="date" id="f-date" value="${esc(x.date||x.shotDate)}">${x.kind==='明細'?'':`<label for="f-amt">金額</label><input id="f-amt" inputmode="numeric" value="${x.amount??x.gross??(x.guess||'')}">`}
  ${t==='sales'?`<label for="f-kind">売ったもの</label><select id="f-kind">${opt(st.lists.products,x.product)}</select>`:t==='moves'?`<label for="f-kind">出金・入金</label><select id="f-kind">${opt(st.lists.moves,x.kind)}</select>`:''}
- ${t==='sales'||t==='receipts'?`<label for="f-pay">${t==='sales'?'受け取り方':'払い方'}</label><select id="f-pay">${opt(t==='sales'?st.lists.salePays:st.lists.pays,x.pay)}</select>`:''}
+ ${t==='sales'||(t==='receipts'&&x.kind!=='明細')?`<label for="f-pay">${t==='sales'?'受け取り方':'払い方'}</label><select id="f-pay">${opt(t==='sales'?st.lists.salePays:st.lists.pays,x.pay)}</select>`:''}
  ${t!=='opening'?`<label for="f-memo">メモ</label><input id="f-memo" value="${esc(x.memo)}">`:''}
  <p class="two">${t==='sales'||t==='moves'?`<button class="danger" data-del="${t}" data-id="${esc(id)}">取り消す</button>`:'<button data-close>やめる</button>'}<button class="go" id="f-save">保存する</button></p></div>`;$('#dlg').showModal()}
 const openImg=f=>new Promise((ok,ng)=>{const i=new Image(),u=URL.createObjectURL(f);i.onload=()=>{i.w=i.naturalWidth;i.h=i.naturalHeight;ok(i)};i.onerror=()=>{URL.revokeObjectURL(u);ng(new Error('この写真は開けません。JPEGで撮り直してください。'))};i.src=u});
@@ -287,43 +456,63 @@ async function shrink(f){if(f.type==='application/pdf')return{mime:f.type,data:a
  return{mime:'image/jpeg',data:c.toDataURL('image/jpeg',.8).split(',')[1]}}
 const b64=f=>new Promise((ok,ng)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.onerror=()=>ng(r.error);r.readAsDataURL(f)});
 const val=s=>$(s).value.trim();
+const minus=v=>{v=v.normalize('NFKC').replace(/[−ー△▲]/g,'-');return v[0]==='-'?-num(v.slice(1)):num(v)};
+const readLines=()=>[...document.querySelectorAll('.lines>div')].map(d=>{const f=k=>d.querySelector(`[data-f=${k}]`).value.trim(),[account,sub]=f('account').split('|'),o={account,desc:f('desc'),rate:+f('rate'),gross:minus(f('gross'))};if(sub)o.sub=sub;if(f('biz')!=='100')o.biz=num(f('biz'));if(isNaN(o.gross)||isNaN(o.biz??0))throw new Error('内訳の金額と割合を数字で入れてください');return o});
 const amount=s=>{const n=num(val(s));if(isNaN(n))throw new Error('金額を数字で入れてください');return n};
 
 document.addEventListener('click',e=>{const b=e.target.closest('button,tr[tabindex]');if(!b)return;const D=b.dataset;
  if(D.tab){tab=D.tab;scrollTo(0,0);return draw().catch(x=>{main.innerHTML=`<div class="err">${esc(x.message)}</div>`})}
- if(D.v!==undefined){const p=b.parentNode;p.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));const n=p.dataset.pick;if(n==='pay')pay=D.v;if(n==='product')saleForm.product=D.v;if(n==='salePay')saleForm.pay=D.v;if(n==='moveKind')moveKind=D.v;return}
+ if(D.v!==undefined){const p=b.parentNode;p.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));const n=p.dataset.pick;if(n==='shotKind'){shotKind=D.v;main.querySelectorAll('[data-rec]').forEach(x=>x.hidden=D.v!=='レシート')}if(n==='pay')pay=D.v;if(n==='product')saleForm.product=D.v;if(n==='salePay')saleForm.pay=D.v;if(n==='moveKind')moveKind=D.v;return}
  if(D.close!==undefined)return $('#dlg').close();
  if(D.photo){const d=$('#dlg');d.innerHTML=closeBtn+'<div id="ph">読み込んでいます…</div>';d.showModal();return photo(D.photo,$('#ph')).catch(x=>{$('#ph').textContent=x.message})}
  if(D.edit)return edit(D.edit);
  if(D.fix)return fix(D.fix,D.id);
  if(D.rmline!==undefined)return b.parentNode.remove();
+ if(D.j)return openJ(D.j);
+ if(D.gl){glKey=D.gl;tab='gl';scrollTo(0,0);return draw()}
+ if(D.jphoto){$('#dlg').close();const d=$('#dlg');d.innerHTML=closeBtn+'<div id="ph">読み込んでいます…</div>';d.showModal();return photo(D.jphoto,$('#ph')).catch(x=>{$('#ph').textContent=x.message})}
+ if(D.jedit){const [t,id]=D.jedit.split(':'),j=bk.j.find(x=>x.t===t&&x.id===id);return run(async()=>{await inMonth(t,id,j.date);if($('#dlg').open)$('#dlg').close();const r=st[t].find(x=>x.id===id);if(t==='receipts'&&r.status!=='未処理')edit(id);else fix(t,id)})}
+ if(D.jdel){if(confirm('この仕訳を取り消しますか？'))run(async()=>{await call('adminJournal',{id:D.jdel,del:true});await reBook('取り消しました')});return}
+ if(D.same!==undefined){const d=bk.dup[D.same];if(d.t==='moves'&&!confirm(`${d.label} ${yen(d.amount)} を取り消しますか？ 現金出納帳からも消えます。`))return;return run(async()=>{if(d.t==='moves'){await call('remove',{table:'moves',id:d.id})}else await call('adminAssign',{t:d.t,id:d.id,link:d.pairs[D.n].key});await reBook('1件にまとめました')})}
+ if(D.differ!==undefined){const d=bk.dup[D.differ];return run(async()=>{await call('adminAssign',{t:d.t,id:d.id,nodup:true});await reBook('別の取引として残しました')})}
+ if(D.undo){if(confirm(`「${D.undo}」の、最後に取り込んだ明細を消しますか？`))run(async()=>{const r=await call('adminBankUndo',{book:D.undo});await reBook(r.removed+'行を消しました')});return}
+ if(D.bankapply!==undefined){const s=b.closest('section'),links={};s.querySelectorAll('select[data-i]').forEach(x=>links[x.dataset.i]=x.value);return run(async()=>{b.disabled=true;try{const r=await call('adminApply',{name:s.dataset.file,links});await load(true);await reBook(r.applied+'行を取り込みました')}finally{b.disabled=false}})}
  if(D.del){if(confirm('この記録を取り消しますか？'))run(async()=>{await submit({fn:'remove',args:{table:D.del,id:D.id},t:D.del,id:D.id,prev:rec(D.del,D.id),next:null},'','取り消しました')});return}
  if(D.answer)return run(async()=>{const answer=val('#a-'+D.answer);if(!answer)throw new Error('答えを入れてください');await submit({fn:'answer',args:{id:D.answer,answer},t:'receipts',id:D.answer,prev:null,next:{answer}},'','答えを送りました')});
  if(D.drop){if(confirm('この記録を送るのをやめて、携帯から消しますか？'))run(async()=>{await tx('readwrite',(o,q)=>{q.delete(D.drop);o.openCursor().onsuccess=e=>{const c=e.target.result;if(c){if(c.value.id===D.drop&&!c.value.sentAt)c.delete();c.continue()}}});await show()},'消しました');return}
  if(D.apply){const s=b.closest('section'),ids=[...s.querySelectorAll('input:checked')].map(x=>x.dataset.id);return run(async()=>{const r=await call('adminApply',{name:s.dataset.file,ids});await load();toast(r.applied+'件を反映しました'+(r.left?`（残り${r.left}件）`:''))})}
  const A={
  reload:()=>run(async()=>{if(!base)return start();await Promise.race([sync(),wait(15000)]);if(await load())toast('最新にしました')}),'b-sync':()=>run(async()=>{await Promise.race([sync(),wait(30000)]);if(await load()&&!st.wait.length)toast('送りました')}),'b-cam':()=>$('#cam').click(),'b-pick':()=>$('#pickFile').click(),'b-cancel':()=>{files=[];draw()},
- 'b-send':()=>run(async()=>{const g=$('#guess')&&val('#guess')?amount('#guess'):null,memo=val('#memo'),shot=val('#shot');if(!shot)throw new Error('レシートの日付を入れてください');b.disabled=true;b.textContent='送っています…';try{const ns=[],n=files.length;while(files.length){const it=Object.assign({id:newId('R'),pay,memo,guess:g,shotDate:shot},await shrink(files[0]));
+ 'b-send':()=>run(async()=>{const doc=st.books&&shotKind!=='レシート',g=!doc&&$('#guess')&&val('#guess')?amount('#guess'):null,memo=val('#memo'),shot=val('#shot');if(!shot)throw new Error('日付を入れてください');b.disabled=true;b.textContent='送っています…';try{const ns=[],n=files.length;while(files.length){const it=Object.assign({id:newId('R'),pay:doc?'':pay,memo,guess:g,shotDate:shot},doc&&{kind:'明細'},await shrink(files[0]));
   try{ns.push(await tx('readwrite',(o,q)=>{q.put({id:it.id,mime:it.mime,data:it.data});return o.add(recOp(it))}))}catch(e){await call('addReceipt',it)}files.shift()}
-  const r=ns.length?await sent(ns,30000):{};if(r.left){await show();toast('写真を携帯に残しました。電波が戻ると自動で送ります。')}else{ym=shot.slice(0,7);await load();toast(n+'枚を送りました')}}finally{if(b.isConnected){b.disabled=false;b.textContent='送る'}}}),
+  const r=ns.length?await sent(ns,30000):{};if(r.left){await show();toast('写真を携帯に残しました。電波が戻ると自動で送ります。')}else{shotKind='レシート';ym=shot.slice(0,7);await load();toast(n+'枚を送りました')}}finally{if(b.isConnected){b.disabled=false;b.textContent='送る'}}}),
  'b-sale':()=>run(()=>saveSale({id:b.dataset.rid||(b.dataset.rid=newId('S')),date:val('#s-date'),product:saleForm.product,pay:saleForm.pay,gross:amount('#s-gross'),memo:val('#s-memo')},null,'売上を記録しました')),
  'b-count':()=>run(async()=>{await call('addCount',{date:val('#c-date'),amount:amount('#c-amt')});await load()},'記録しました'),
  'b-move':()=>run(()=>saveMove({id:b.dataset.rid||(b.dataset.rid=newId('M')),date:val('#m-date'),kind:moveKind,amount:amount('#m-amt'),memo:val('#m-memo')},null,'記録しました')),
+ 'b-acc':()=>setMode('acc','tb'),'b-day':()=>{setMode('day','sum').then(()=>refresh())},'b-only':()=>{only=!only;draw()},'b-jnew':()=>jform(null),'b-csv':()=>$('#csv').click(),
+ 'b-csvgo':()=>run(async()=>{const groups={};$('#dlg').querySelectorAll('[data-g]').forEach(x=>groups[x.dataset.g]=x.value);const r=await call('adminCsv',{name:csv.name,text:csv.text,groups,apply:true});csv=null;await reBook(r.applied+'件を取り込みました')}),
+ 'b-out':()=>run(async()=>{const r=mfRows(bk),x=toSjis(csvText(r.rows));if(!r.n)throw new Error('書き出す仕訳がありません');const w=bk.j.filter(j=>j.w).length;if((w||r.one||x.bad.length)&&!confirm([w?`科目が決まっていない取引が${w}件あり、「未確定」のまま出ます。`:'',r.one?`税率1%の行が${r.one}行あり、税区分は「不明」で出ます。マネーフォワードで選び直してください。`:'',x.bad.length?`「${x.bad.join(' ')}」は変換できないため「?」になります。`:''].filter(Boolean).join('\n')+'\n書き出しますか？'))return;save(new Blob([x.bytes],{type:'text/csv'}),`仕訳帳_${by}.csv`);toast(r.n+'件を書き出しました')}),
+ 'as-save':()=>run(async()=>{const f=$('#as-form').dataset,link=$('#as-link')?val('#as-link'):'',a={t:f.t,id:f.id,note:val('#as-note')};if(link)a.link=link;else{a.lines=readLines();if(a.lines.some(l=>!l.account))throw new Error('科目を選んでください');a.invoiceNo=val('#as-inv').normalize('NFKC').replace(/[-\s]/g,'').toUpperCase();a.invoice=$('#as-free').checked?'不要':''}await call('adminAssign',a);await reBook('保存しました')}),
+ 'j-save':()=>run(async()=>{must(val('#j-d')&&val('#j-c'),'借方と貸方の科目を選んでください');await call('adminJournal',{id:$('#j-form').dataset.id,date:val('#j-date'),memo:val('#j-memo'),d:val('#j-d'),c:val('#j-c'),v:amount('#j-amt'),rate:+val('#j-rate'),invoiceNo:val('#j-inv').normalize('NFKC').replace(/[-\s]/g,'').toUpperCase()});await reBook('保存しました')}),
  'b-cmp':()=>run(async()=>{cmp={year:amount('#p-year'),extra:val('#p-extra')?amount('#p-extra'):0};await draw()}),
- 'f-save':()=>run(async()=>{const f=$('#f-form').dataset,d=val('#f-date'),n=val('#f-amt')?amount('#f-amt'):0;
+ 'f-save':()=>run(async()=>{const f=$('#f-form').dataset,d=val('#f-date'),n=$('#f-amt')&&val('#f-amt')?amount('#f-amt'):0;
   if(f.t==='opening'){await call('setOpening',{date:d,amount:n});$('#dlg').close();await load();return toast('直しました')}
   const old=rec(f.t,f.id),x={id:f.id,date:d,memo:val('#f-memo')},done='直しました';
   if(f.t==='sales')return saveSale(Object.assign(x,{gross:n,product:val('#f-kind'),pay:val('#f-pay')}),old,done);
   if(f.t==='moves')return saveMove(Object.assign(x,{amount:n,kind:val('#f-kind')}),old,done);
-  if(!d)throw new Error('日付を入れてください');const a={id:f.id,shotDate:d,guess:n,pay:val('#f-pay'),memo:x.memo};
+  if(!d)throw new Error('日付を入れてください');const a={id:f.id,shotDate:d,guess:n,pay:$('#f-pay')?val('#f-pay'):'',memo:x.memo};
   return submit({fn:'fixReceipt',args:a,t:'receipts',id:f.id,prev:old,next:Object.assign({},old,a)},d,done)}),
- 'b-line':()=>$('.lines').insertAdjacentHTML('beforeend',lineHtml({account:st.lists.accounts[0],rate:10})),
+ 'b-line':()=>$('.lines').insertAdjacentHTML('beforeend',$('#as-form')?lineHtml({rate:0},accOpts('')):lineHtml({account:st.lists.accounts[0],rate:10})),
  'b-excl':()=>{if(confirm('このレシートを帳簿の対象外にしますか？'))run(async()=>{await call('adminSave',{id:$('#e-form').dataset.id,exclude:true});$('#dlg').close();await load()},'対象外にしました')},
- 'b-save':()=>run(async()=>{const rec={date:val('#e-date'),vendor:val('#e-vendor'),total:amount('#e-total'),invoiceNo:val('#e-inv').normalize('NFKC').replace(/[-\s]/g,'').toUpperCase(),invoice:$('#e-free').checked?'不要':'',pay:val('#e-pay'),note:val('#e-note')};rec.lines=[...document.querySelectorAll('.lines>div')].map(d=>{const f=k=>d.querySelector(`[data-f=${k}]`).value.trim(),o={account:f('account'),desc:f('desc'),rate:+f('rate'),gross:num(f('gross'))};if(f('biz')!=='100')o.biz=num(f('biz'));if(isNaN(o.gross)||isNaN(o.biz??0))throw new Error('内訳の金額と割合を数字で入れてください');return o});await call('adminSave',{id:$('#e-form').dataset.id,rec});$('#dlg').close();await load()},'確定しました')};
+ 'b-save':()=>run(async()=>{const rec={date:val('#e-date'),vendor:val('#e-vendor'),total:amount('#e-total'),invoiceNo:val('#e-inv').normalize('NFKC').replace(/[-\s]/g,'').toUpperCase(),invoice:$('#e-free').checked?'不要':'',pay:val('#e-pay'),note:val('#e-note')};rec.lines=readLines();await call('adminSave',{id:$('#e-form').dataset.id,rec});$('#dlg').close();await load()},'確定しました')};
  if(A[b.id])A[b.id]()});
 for(const s of ['#cam','#pickFile'])$(s).addEventListener('change',e=>{files=files.concat([...e.target.files]);e.target.value='';if(files.length)draw().then(()=>$('#ready').scrollIntoView({block:'center'}))});
 document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches('tr[tabindex]'))e.target.click()});
-document.addEventListener('change',e=>{if(e.target.id==='ym'&&e.target.value){ym=e.target.value;run(()=>load())}});
+document.addEventListener('change',e=>{const t=e.target,v=t.value;if(t.id==='ym'&&v){ym=v;run(()=>load())}
+ if(t.id==='by'){by=+v;draw()}if(t.id==='bm'){bm=+v;only='';draw()}if(t.id==='gl-a'){glKey=v;draw()}if(t.id==='q'){q=v.trim();draw()}
+ if(t.id==='as-link')$('#as-own').hidden=!!v;
+ if(t.dataset.f==='account'&&$('#as-form'))t.parentNode.querySelector('[data-f=rate]').value=rateFor(v,$('#as-form').dataset.date);
+ if(t.id==='csv'&&t.files[0]){const f=t.files[0];run(async()=>{const b=new Uint8Array(await f.arrayBuffer());let x;try{x=new TextDecoder('utf-8',{fatal:true}).decode(b)}catch(e){x=new TextDecoder('shift_jis').decode(b)}csv={name:f.name,text:x,groups:{}};t.value='';await csvShow()})}});
 const fail=e=>{main.innerHTML=`<div class="err">${esc(e.message)}</div>`+(GAS?'':'<button id="b-relink">リンクを入れ直す</button>')};
 // 前回の内容があればすぐに出し、裏で送信と更新をする
 async function start(){navigator.storage?.persist?.().catch(()=>{});try{const c=!GAS&&JSON.parse(keep.get('last')||'null');
@@ -334,7 +523,7 @@ function link(s){const m=/#c=([\w-]+)\.([\w-]+)$/.exec(s.trim());if(!m)return fa
 const IOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(/Mac/.test(navigator.platform)&&navigator.maxTouchPoints>1),INAPP=navigator.standalone||matchMedia('(display-mode: standalone)').matches;
 if(!GAS&&IOS)$('link[rel=manifest]')?.remove();
 function askLink(){main.innerHTML='<h2>はじめの設定</h2><div class="card"><label for="l-url">もらったリンクを貼ってください</label><input id="l-url" autocomplete="off"><p><button class="go" id="b-link">始める</button></p></div>'}
-let inst=null;const showInst=()=>{if($('#b-inst')||!inst)return;$('header').insertAdjacentHTML('beforeend','<button class="small" id="b-inst">携帯に入れる</button>')};
+let inst=null;const showInst=()=>{if($('#b-inst')||!inst)return;$('header>span').insertAdjacentHTML('afterbegin','<button class="small" id="b-inst">携帯に入れる</button>')};
 addEventListener('beforeinstallprompt',e=>{e.preventDefault();inst=e;showInst()});addEventListener('appinstalled',()=>{inst=null;$('#b-inst')?.remove()});
 document.addEventListener('click',e=>{const i=e.target.id;if(i==='b-relink')askLink();if(i==='b-link'){if(link(val('#l-url')))boot();else toast('リンクの形が違います。最後まで貼ってください。',true)}if(i==='b-inst'&&inst){inst.prompt();inst=null;e.target.remove()}});
 function boot(){if(GAS)return google.script.url.getLocation(l=>{KEY=(l.parameter&&l.parameter.k)||'';start()});
