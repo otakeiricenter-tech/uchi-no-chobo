@@ -40,6 +40,20 @@ input[type=checkbox]{width:24px;min-height:24px;height:24px}
 .warn{background:var(--warnbg);border-radius:6px;padding:6px 10px;margin:6px 0}.err{background:var(--badbg);color:var(--bad);border-radius:6px;padding:6px 10px;margin:6px 0}
 #wait{background:var(--warnbg);padding:8px 16px;border-bottom:1px solid var(--line);font-size:16px}#wait summary{padding:6px 0;cursor:pointer}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+/* 現金出納帳 */
+.bookwrap{overflow-x:auto;margin:12px 0;background:#fff;border:1px solid #7d8b85}
+.book{font-variant-numeric:tabular-nums}
+.book caption{font-weight:700;font-size:18px;padding:10px 4px}
+.book th,.book td{border:1px solid #aab6b0;padding:8px}
+.book th{background:#dce8e2;color:var(--ink);text-align:center}
+.book td:nth-child(n+3){text-align:right}
+.book .what{width:100%;min-width:7em;white-space:normal;overflow-wrap:anywhere}
+.book .what .sub,.book .what .tag{font-size:13px}
+.book tr:is(.carry,.total) td{background:#f0f4f2;font-weight:700}
+.book tbody tr[tabindex]{cursor:pointer}.book tbody tr[tabindex]:hover td{background:#f6faf8}
+.book tr:focus-visible{outline:3px solid #2b7de9;outline-offset:-3px}
+.book .neg{color:var(--bad)}
+@media(max-width:480px){.bookwrap{margin:12px -16px;border-left:0;border-right:0}.book{font-size:13px;line-height:1.4}.book th,.book td{padding:10px 3px}.book .what{min-width:5.5em}.book .what .sub,.book .what .tag{font-size:12px;padding:0 4px}.book .what .sub{padding:0}.book th:first-child,.book td:first-child{border-left:0}.book th:last-child,.book td:last-child{border-right:0}}
 @media(max-width:480px){.big{font-size:23px}.two{gap:8px}}
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:16px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;white-space:nowrap}th{color:var(--sub)}
 #toast{position:fixed;left:16px;right:16px;bottom:84px;max-width:560px;margin:auto;background:#1d2a26;color:#fff;border-radius:8px;padding:12px 16px;z-index:20}
@@ -101,6 +115,7 @@ function overlay(b, list) {
     } else if (i >= 0) L.splice(i, 1);
   });
   c.rows.sort(function (a, d) { return a.date < d.date ? -1 : a.date > d.date ? 1 : a.order - d.order; });
+  c.carry = carry; // 前月繰越
   c.rows.forEach(function (r) { if (carry !== null) carry += r.amount; r.balance = carry; });
   return s;
 }
@@ -201,7 +216,7 @@ cash(){
  const c=st.cash,last=c.checks.slice().sort((a,b)=>a.date<b.date?1:-1)[0];
  main.innerHTML=`<div class="card"><span class="sub">帳簿の現金残高</span><div class="big num" style="text-align:left">${yen(c.balance)}</div><div class="row"><span>はじめの金額 ${yen(st.opening.amount)}<br><span class="sub">${st.opening.date?st.opening.date.replace(/-/g,'/')+' から':'まだ決めていません'}</span></span><button class="small" data-fix="opening">${st.opening.date?'直す':'決める'}</button></div>${c.before?`<div class="warn">始める日より前の記録が${c.before}件あり、出納帳に出していません。出すときは「はじめの金額」の日付を早めてください。</div>`:''}${c.unknown?`<div class="warn">金額がまだわからない現金のレシートが${c.unknown}枚あります。その分は引かれていません。</div>`:''}</div>
  <h2>入金・出金を入れる</h2><div class="card"><p class="sub">売上の画面で入れた現金と、現金払いのレシートは自動で入ります。ここにはそれ以外を入れます。</p>${pick('moveKind',st.lists.moves,moveKind)}<div class="two"><div><label for="m-date">日付</label><input type="date" id="m-date" value="${st.today}"></div><div><label for="m-amt">金額</label><input id="m-amt" inputmode="numeric"></div></div><label for="m-memo">何のお金か</label><input id="m-memo" placeholder="例 銀行に預けた、パート給与"><p><button class="go" id="b-move" style="width:100%">記録する</button></p></div>
- <h2>現金出納帳 ${+ym.slice(5)}月</h2>${month()}<div class="card" style="margin-top:12px">${c.rows.map(r=>{const x=st[r.t].find(y=>y.id===r.id)||{},can=r.t!=='receipts'||x.status==='未処理';return `<div class="row"><span>${md(r.date)} ${esc(r.label)}${mark(x)}<br><span class="sub">${esc(r.note)}</span></span><span class="num"><b>${r.amount>0?'入 ':'出 '}${yen(Math.abs(r.amount))}</b><br><span class="sub">残高 ${r.balance===null?'は送ったあとに出ます':yen(r.balance)}</span> ${can?`<button class="small" data-fix="${r.t}" data-id="${r.id}">直す</button>`:st.role==='admin'?`<button class="small" data-edit="${r.id}">直す</button>`:''}</span></div>`}).join('')||'この月の記録はまだありません。'}</div>
+ <h2>現金出納帳</h2>${month()}${cashTable()}
  ${st.role==='admin'?`<details class="card"><summary>実際の現金と合っているか確かめる</summary><div class="two"><div><label for="c-date">日付</label><input type="date" id="c-date" value="${st.today}"></div><div><label for="c-amt">数えた金額</label><input id="c-amt" inputmode="numeric"></div></div><p><button class="go" id="b-count">くらべる</button></p>${last?`<div class="${last.diff?'warn':''}">${md(last.date)}：実際 ${yen(last.actual)}／帳簿 ${yen(last.book)}<br><b>${last.diff?'ずれ '+yen(last.diff):'ぴったりです'}</b></div>`:''}</details>`:''}`;
 },
 sum(){
@@ -232,6 +247,14 @@ async cmp(){
  ${show('今までの記録だけで計算',r.actual,'確定したレシートと売上だけを使っています。')}
  <div class="card"><h3>計算の前提</h3><p class="sub">売上税額・仕入税額とも割戻し計算、課税売上割合95%以上、10%の売上は第3種（70%）としています。2年前の課税売上が5,000万円を超える年は、簡易課税を選べません。中間納付は差し引いていません。申告前に税務署か税理士へ確認してください。</p></div>`;
 }};
+// 日付・摘要・入金・出金・残高の表。行を押すと直せる
+function cashTable(){const c=st.cash,n=v=>v===null?'—':(v<0?'−':'')+Math.abs(v).toLocaleString('ja-JP'),bal=v=>`<td class="${v<0?'neg':''}">${n(v)}</td>`;
+ const first=st.opening.date.slice(0,7)>=ym,end=c.rows.length?c.rows[c.rows.length-1].balance:c.carry,sumOf=k=>c.rows.reduce((a,r)=>a+(r.amount*k>0?r.amount*k:0),0);
+ const row=r=>{const x=st[r.t].find(y=>y.id===r.id)||{},act=r.t!=='receipts'||x.status==='未処理'?`data-fix="${r.t}" data-id="${r.id}"`:st.role==='admin'?`data-edit="${r.id}"`:`data-photo="${r.id}"`;
+  return `<tr tabindex="0" ${act}><td>${md(r.date)}</td><td class="what">${esc(r.label)}${r.note?` <span class="sub">${esc(r.note)}</span>`:''}${mark(x)}</td><td>${r.amount>0?n(r.amount):''}</td><td>${r.amount<0?n(-r.amount):''}</td>${bal(r.balance)}</tr>`};
+ return `<div class="bookwrap"><table class="book"><caption>${ym.slice(0,4)}年${+ym.slice(5)}月　現金出納帳</caption><thead><tr><th>日付</th><th>摘要</th><th>入金</th><th>出金</th><th>残高</th></tr></thead><tbody>
+ <tr class="carry"><td>${first&&st.opening.date.slice(0,7)===ym?md(st.opening.date):''}</td><td class="what">${first?'はじめの金額':'前月繰越'}</td><td></td><td></td>${bal(c.carry)}</tr>${c.rows.map(row).join('')||'<tr><td></td><td class="what">この月の記録はまだありません</td><td></td><td></td><td></td></tr>'}
+ <tr class="total"><td></td><td class="what">月計</td><td>${n(sumOf(1))}</td><td>${n(sumOf(-1))}</td><td></td></tr><tr class="total"><td></td><td class="what">次月繰越</td><td></td><td></td>${bal(end)}</tr></tbody></table></div><p class="sub">行を押すと、内容を直せます。${c.rows.some(r=>r.balance<0)?'<span style="color:var(--bad)">残高が赤い所は、現金がマイナスです。入金の入れ忘れなどがないか確かめてください。</span>':''}</p>`}
 function recRow(r){return `<div class="row"><span>${TAG[r.status]} ${md(r.date||r.shotDate)} ${esc(r.vendor||r.memo||'レシート')}${mark(r)}${r.calc?`<br><span class="sub">${taxLine(r.calc)}</span>`:''}</span><span class="num">${r.lines?yen(r.total):r.guess?yen(r.guess):'金額なし'}<br>${r.status==='未処理'?`<button class="small" data-fix="receipts" data-id="${r.id}">直す</button> `:st.role==='admin'&&r.lines?`<button class="small" data-edit="${r.id}">直す</button> `:''}<button class="small" data-photo="${r.id}">写真</button></span></div>`}
 
 async function photo(id,into){const p=await tx('readonly',(s,q)=>q.get(id)).catch(()=>null)||await call('photo',{id});const bin=Uint8Array.from(atob(p.data),c=>c.charCodeAt(0)),u=URL.createObjectURL(new Blob([bin],{type:p.mime}));into.innerHTML=p.mime==='application/pdf'?`<a href="${u}" target="_blank" download="${esc(id)}.pdf">PDFを開く</a>`:`<img class="photo" alt="レシートの写真" src="${u}">`}
@@ -266,7 +289,7 @@ const b64=f=>new Promise((ok,ng)=>{const r=new FileReader();r.onload=()=>ok(r.re
 const val=s=>$(s).value.trim();
 const amount=s=>{const n=num(val(s));if(isNaN(n))throw new Error('金額を数字で入れてください');return n};
 
-document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const D=b.dataset;
+document.addEventListener('click',e=>{const b=e.target.closest('button,tr[tabindex]');if(!b)return;const D=b.dataset;
  if(D.tab){tab=D.tab;scrollTo(0,0);return draw().catch(x=>{main.innerHTML=`<div class="err">${esc(x.message)}</div>`})}
  if(D.v!==undefined){const p=b.parentNode;p.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));const n=p.dataset.pick;if(n==='pay')pay=D.v;if(n==='product')saleForm.product=D.v;if(n==='salePay')saleForm.pay=D.v;if(n==='moveKind')moveKind=D.v;return}
  if(D.close!==undefined)return $('#dlg').close();
@@ -299,6 +322,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
  'b-save':()=>run(async()=>{const rec={date:val('#e-date'),vendor:val('#e-vendor'),total:amount('#e-total'),invoiceNo:val('#e-inv').normalize('NFKC').replace(/[-\s]/g,'').toUpperCase(),invoice:$('#e-free').checked?'不要':'',pay:val('#e-pay'),note:val('#e-note')};rec.lines=[...document.querySelectorAll('.lines>div')].map(d=>{const f=k=>d.querySelector(`[data-f=${k}]`).value.trim(),o={account:f('account'),desc:f('desc'),rate:+f('rate'),gross:num(f('gross'))};if(f('biz')!=='100')o.biz=num(f('biz'));if(isNaN(o.gross)||isNaN(o.biz??0))throw new Error('内訳の金額と割合を数字で入れてください');return o});await call('adminSave',{id:$('#e-form').dataset.id,rec});$('#dlg').close();await load()},'確定しました')};
  if(A[b.id])A[b.id]()});
 for(const s of ['#cam','#pickFile'])$(s).addEventListener('change',e=>{files=files.concat([...e.target.files]);e.target.value='';if(files.length)draw().then(()=>$('#ready').scrollIntoView({block:'center'}))});
+document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches('tr[tabindex]'))e.target.click()});
 document.addEventListener('change',e=>{if(e.target.id==='ym'&&e.target.value){ym=e.target.value;run(()=>load())}});
 const fail=e=>{main.innerHTML=`<div class="err">${esc(e.message)}</div>`+(GAS?'':'<button id="b-relink">リンクを入れ直す</button>')};
 // 前回の内容があればすぐに出し、裏で送信と更新をする
